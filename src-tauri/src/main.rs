@@ -434,28 +434,27 @@ fn page_script(tnr: bool) -> String {
     format!("(()=>{{const css={css:?},tnr={tnr_css:?};{PAGE_JS}}})();")
 }
 
-// Times New Roman for website text. Icons on websites are drawn with icon fonts
-// (Google's Material Symbols, Font Awesome and the like), so forcing a text font
-// on them turns every icon into an empty box. Known icon classes are left alone
-// here, and PAGE_JS marks the rest with data-browser-icon.
-const TNR_CSS: &str = "body,body *:not(i):not(svg):not(svg *):not(math):not(math *):not(code):not(pre):not(kbd):not(samp)\
-:not([data-browser-icon]):not([class*='icon' i]):not([class*='symbol' i]):not([class*='material' i]):not([class*='glyph' i])\
-:not([class*='fa-']):not(.fa):not(.fas):not(.far):not(.fab):not(.fal){font-family:'Times New Roman',Times,serif!important}";
+// Times New Roman for reading text only: article paragraphs and the headings,
+// lists and quotes around them. Menus, buttons, panels and icons keep the
+// website's own look. PAGE_JS marks reading text with data-browser-read.
+const TNR_CSS: &str = "[data-browser-read],[data-browser-read] *:not(i):not(svg):not(svg *):not(math):not(math *):not(code):not(pre):not(kbd):not(samp)\
+:not([class*='icon' i]):not([class*='symbol' i]):not([class*='material' i]):not([class*='glyph' i]):not([class*='fa-'])\
+{font-family:'Times New Roman',Times,serif!important}";
 
-// Adds the style sheet, then (with Times New Roman on) watches the page for icons
-// whose class names give nothing away: their characters sit in Unicode's private
-// use area, which only icon fonts use.
+// Adds the style sheet, then (with Times New Roman on) finds reading text: a
+// paragraph of 80 or more characters outside menus, headers and buttons. Where a
+// block holds two or more such paragraphs, its headings, lists, quotes and
+// captions join in. Pages that load more text later are checked again.
 const PAGE_JS: &str = r#"const add=()=>{if(document.getElementById('__browser_css'))return;const s=document.createElement('style');s.id='__browser_css';s.textContent=css+tnr;(document.head||document.documentElement).appendChild(s)};
 if(document.documentElement)add();document.addEventListener('DOMContentLoaded',add);
 if(!tnr)return;
-const ANY=/[\u{E000}-\u{F8FF}\u{F0000}-\u{10FFFF}]/u,ONLY=/^[\s​\u{E000}-\u{F8FF}\u{F0000}-\u{10FFFF}]+$/u,M='data-browser-icon';
-const icon=t=>!!t&&ANY.test(t)&&ONLY.test(t);
-const pseudo=(el,p)=>{const c=getComputedStyle(el,p).content;return !!c&&c!=='none'&&c!=='normal'&&icon(c.replace(/^["']|["']$/g,''))};
-const check=el=>{if(!el||el.nodeType!==1||el.namespaceURI!=='http://www.w3.org/1999/xhtml')return;let own='';for(const n of el.childNodes)if(n.nodeType===3)own+=n.data;
-const yes=icon(own)||(!el.firstElementChild&&!own.trim()&&(pseudo(el,'::before')||pseudo(el,'::after')));if(yes!==el.hasAttribute(M))el.toggleAttribute(M,yes)};
-const walk=r=>{if(!r||r.nodeType!==1)return;check(r);for(const e of r.getElementsByTagName('*'))check(e)};
-new MutationObserver(ms=>{for(const m of ms){if(m.type==='characterData')check(m.target.parentElement);else for(const n of m.addedNodes){if(n.nodeType===3)check(n.parentElement);else walk(n)}}}).observe(document,{childList:true,subtree:true,characterData:true});
-document.addEventListener('DOMContentLoaded',()=>walk(document.body));addEventListener('load',()=>walk(document.body));"#;
+const R='data-browser-read',UI='nav,header,footer,aside,button,form,menu,[role=navigation],[role=menu],[role=menubar],[role=toolbar],[role=button],[role=tab],[role=tablist],[role=dialog],[contenteditable=true]';
+const scan=()=>{if(!document.body)return;const blocks=new Map();
+for(const p of document.body.querySelectorAll('p,blockquote')){if(p.textContent.trim().length<80||p.closest(UI))continue;if(!p.hasAttribute(R))p.setAttribute(R,'');const b=p.parentElement;if(b)blocks.set(b,(blocks.get(b)||0)+1)}
+for(const [b,n] of blocks){if(n<2)continue;const root=b.closest('article,[itemprop=articleBody]')||b;for(const e of root.querySelectorAll('h1,h2,h3,h4,h5,h6,p,li,blockquote,figcaption,dd,dt'))if(!e.hasAttribute(R)&&!e.closest(UI))e.setAttribute(R,'')}};
+let t=0;const later=()=>{if(!t)t=setTimeout(()=>{t=0;scan()},300)};
+document.addEventListener('DOMContentLoaded',scan);addEventListener('load',scan);
+new MutationObserver(ms=>{for(const m of ms)for(const n of m.addedNodes)if(n.nodeType===1&&!n.id?.startsWith('__browser')){later();return}}).observe(document,{childList:true,subtree:true});"#;
 
 #[tauri::command]
 async fn open_tab(app: AppHandle, label: String, url: String, active: bool) -> Result<(), String> {
