@@ -427,20 +427,35 @@ fn is_ad(uri: &str) -> bool {
 // Runs inside every web page: hides leftover ad slots, cookie and sign-up nags,
 // and (when switched on) shows the text in Times New Roman.
 fn page_script(tnr: bool) -> String {
-    let mut css = String::from(
-        "ins.adsbygoogle,[id^='google_ads'],[id^='div-gpt-ad'],[class*='ad-slot'],[class*='AdSlot'],[data-ad-slot],[aria-label='Advertisement'],\
+    let css = "ins.adsbygoogle,[id^='google_ads'],[id^='div-gpt-ad'],[class*='ad-slot'],[class*='AdSlot'],[data-ad-slot],[aria-label='Advertisement'],\
          iframe[src*='doubleclick'],iframe[src*='googlesyndication'],[id*='taboola'],[class*='taboola'],[class*='outbrain'],\
-         [id*='onetrust-banner'],#credential_picker_container,[class*='newsletter-popup'],[class*='signup-modal']{display:none!important}",
-    );
-    if tnr {
-        css.push_str(
-            "body,body *:not(i):not(svg):not(svg *):not(code):not(pre):not(kbd):not(samp):not([class*='icon']):not([class*='Icon']):not([class*='material']):not([class*='fa-']):not([class*='glyph']){font-family:'Times New Roman',Times,serif!important}",
-        );
-    }
-    format!(
-        "(()=>{{const css={css:?};const add=()=>{{if(document.getElementById('__browser_css'))return;const s=document.createElement('style');s.id='__browser_css';s.textContent=css;(document.head||document.documentElement).appendChild(s)}};if(document.documentElement)add();document.addEventListener('DOMContentLoaded',add);}})();"
-    )
+         [id*='onetrust-banner'],#credential_picker_container,[class*='newsletter-popup'],[class*='signup-modal']{display:none!important}";
+    let tnr_css = if tnr { TNR_CSS } else { "" };
+    format!("(()=>{{const css={css:?},tnr={tnr_css:?};{PAGE_JS}}})();")
 }
+
+// Times New Roman for website text. Icons on websites are drawn with icon fonts
+// (Google's Material Symbols, Font Awesome and the like), so forcing a text font
+// on them turns every icon into an empty box. Known icon classes are left alone
+// here, and PAGE_JS marks the rest with data-browser-icon.
+const TNR_CSS: &str = "body,body *:not(i):not(svg):not(svg *):not(math):not(math *):not(code):not(pre):not(kbd):not(samp)\
+:not([data-browser-icon]):not([class*='icon' i]):not([class*='symbol' i]):not([class*='material' i]):not([class*='glyph' i])\
+:not([class*='fa-']):not(.fa):not(.fas):not(.far):not(.fab):not(.fal){font-family:'Times New Roman',Times,serif!important}";
+
+// Adds the style sheet, then (with Times New Roman on) watches the page for icons
+// whose class names give nothing away: their characters sit in Unicode's private
+// use area, which only icon fonts use.
+const PAGE_JS: &str = r#"const add=()=>{if(document.getElementById('__browser_css'))return;const s=document.createElement('style');s.id='__browser_css';s.textContent=css+tnr;(document.head||document.documentElement).appendChild(s)};
+if(document.documentElement)add();document.addEventListener('DOMContentLoaded',add);
+if(!tnr)return;
+const ANY=/[\u{E000}-\u{F8FF}\u{F0000}-\u{10FFFF}]/u,ONLY=/^[\s​\u{E000}-\u{F8FF}\u{F0000}-\u{10FFFF}]+$/u,M='data-browser-icon';
+const icon=t=>!!t&&ANY.test(t)&&ONLY.test(t);
+const pseudo=(el,p)=>{const c=getComputedStyle(el,p).content;return !!c&&c!=='none'&&c!=='normal'&&icon(c.replace(/^["']|["']$/g,''))};
+const check=el=>{if(!el||el.nodeType!==1||el.namespaceURI!=='http://www.w3.org/1999/xhtml')return;let own='';for(const n of el.childNodes)if(n.nodeType===3)own+=n.data;
+const yes=icon(own)||(!el.firstElementChild&&!own.trim()&&(pseudo(el,'::before')||pseudo(el,'::after')));if(yes!==el.hasAttribute(M))el.toggleAttribute(M,yes)};
+const walk=r=>{if(!r||r.nodeType!==1)return;check(r);for(const e of r.getElementsByTagName('*'))check(e)};
+new MutationObserver(ms=>{for(const m of ms){if(m.type==='characterData')check(m.target.parentElement);else for(const n of m.addedNodes){if(n.nodeType===3)check(n.parentElement);else walk(n)}}}).observe(document,{childList:true,subtree:true,characterData:true});
+document.addEventListener('DOMContentLoaded',()=>walk(document.body));addEventListener('load',()=>walk(document.body));"#;
 
 #[tauri::command]
 async fn open_tab(app: AppHandle, label: String, url: String, active: bool) -> Result<(), String> {
