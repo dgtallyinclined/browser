@@ -427,20 +427,34 @@ fn is_ad(uri: &str) -> bool {
 // Runs inside every web page: hides leftover ad slots, cookie and sign-up nags,
 // and (when switched on) shows the text in Times New Roman.
 fn page_script(tnr: bool) -> String {
-    let mut css = String::from(
-        "ins.adsbygoogle,[id^='google_ads'],[id^='div-gpt-ad'],[class*='ad-slot'],[class*='AdSlot'],[data-ad-slot],[aria-label='Advertisement'],\
+    let css = "ins.adsbygoogle,[id^='google_ads'],[id^='div-gpt-ad'],[class*='ad-slot'],[class*='AdSlot'],[data-ad-slot],[aria-label='Advertisement'],\
          iframe[src*='doubleclick'],iframe[src*='googlesyndication'],[id*='taboola'],[class*='taboola'],[class*='outbrain'],\
-         [id*='onetrust-banner'],#credential_picker_container,[class*='newsletter-popup'],[class*='signup-modal']{display:none!important}",
-    );
-    if tnr {
-        css.push_str(
-            "body,body *:not(i):not(svg):not(svg *):not(code):not(pre):not(kbd):not(samp):not([class*='icon']):not([class*='Icon']):not([class*='material']):not([class*='fa-']):not([class*='glyph']){font-family:'Times New Roman',Times,serif!important}",
-        );
-    }
-    format!(
-        "(()=>{{const css={css:?};const add=()=>{{if(document.getElementById('__browser_css'))return;const s=document.createElement('style');s.id='__browser_css';s.textContent=css;(document.head||document.documentElement).appendChild(s)}};if(document.documentElement)add();document.addEventListener('DOMContentLoaded',add);}})();"
-    )
+         [id*='onetrust-banner'],#credential_picker_container,[class*='newsletter-popup'],[class*='signup-modal']{display:none!important}";
+    let tnr_css = if tnr { TNR_CSS } else { "" };
+    format!("(()=>{{const css={css:?},tnr={tnr_css:?};{PAGE_JS}}})();")
 }
+
+// Times New Roman for reading text only: article paragraphs and the headings,
+// lists and quotes around them. Menus, buttons, panels and icons keep the
+// website's own look. PAGE_JS marks reading text with data-browser-read.
+const TNR_CSS: &str = "[data-browser-read],[data-browser-read] *:not(i):not(svg):not(svg *):not(math):not(math *):not(code):not(pre):not(kbd):not(samp)\
+:not([class*='icon' i]):not([class*='symbol' i]):not([class*='material' i]):not([class*='glyph' i]):not([class*='fa-'])\
+{font-family:'Times New Roman',Times,serif!important}";
+
+// Adds the style sheet, then (with Times New Roman on) finds reading text: a
+// paragraph of 80 or more characters outside menus, headers and buttons. Where a
+// block holds two or more such paragraphs, its headings, lists, quotes and
+// captions join in. Pages that load more text later are checked again.
+const PAGE_JS: &str = r#"const add=()=>{if(document.getElementById('__browser_css'))return;const s=document.createElement('style');s.id='__browser_css';s.textContent=css+tnr;(document.head||document.documentElement).appendChild(s)};
+if(document.documentElement)add();document.addEventListener('DOMContentLoaded',add);
+if(!tnr)return;
+const R='data-browser-read',UI='nav,header,footer,aside,button,form,menu,[role=navigation],[role=menu],[role=menubar],[role=toolbar],[role=button],[role=tab],[role=tablist],[role=dialog],[contenteditable=true]';
+const scan=()=>{if(!document.body)return;const blocks=new Map();
+for(const p of document.body.querySelectorAll('p,blockquote')){if(p.textContent.trim().length<80||p.closest(UI))continue;if(!p.hasAttribute(R))p.setAttribute(R,'');const b=p.parentElement;if(b)blocks.set(b,(blocks.get(b)||0)+1)}
+for(const [b,n] of blocks){if(n<2)continue;const root=b.closest('article,[itemprop=articleBody]')||b;for(const e of root.querySelectorAll('h1,h2,h3,h4,h5,h6,p,li,blockquote,figcaption,dd,dt'))if(!e.hasAttribute(R)&&!e.closest(UI))e.setAttribute(R,'')}};
+let t=0;const later=()=>{if(!t)t=setTimeout(()=>{t=0;scan()},300)};
+document.addEventListener('DOMContentLoaded',scan);addEventListener('load',scan);
+new MutationObserver(ms=>{for(const m of ms)for(const n of m.addedNodes)if(n.nodeType===1&&!n.id?.startsWith('__browser')){later();return}}).observe(document,{childList:true,subtree:true});"#;
 
 #[tauri::command]
 async fn open_tab(app: AppHandle, label: String, url: String, active: bool) -> Result<(), String> {
