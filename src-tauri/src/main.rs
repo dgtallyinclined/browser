@@ -521,6 +521,42 @@ fn show_tab(app: AppHandle, label: String) {
     layout(&app);
 }
 
+// Tabs that are playing sound right now (a video or music), so they are never put to sleep.
+#[tauri::command]
+async fn tabs_playing_audio(app: AppHandle) -> Vec<String> {
+    #[cfg(windows)]
+    {
+        let mut waiting = Vec::new();
+        for (label, wv) in app.webviews() {
+            if !is_tab(&label) {
+                continue;
+            }
+            let (tx, rx) = std::sync::mpsc::channel();
+            let _ = wv.with_webview(move |pw| unsafe {
+                use webview2_com::Microsoft::Web::WebView2::Win32::*;
+                use windows::core::Interface;
+                let mut playing = windows::core::BOOL(0);
+                if let Ok(core) = pw.controller().CoreWebView2() {
+                    if let Ok(c8) = core.cast::<ICoreWebView2_8>() {
+                        let _ = c8.IsDocumentPlayingAudio(&mut playing);
+                    }
+                }
+                let _ = tx.send(playing.as_bool());
+            });
+            waiting.push((label, rx));
+        }
+        waiting
+            .into_iter()
+            .filter_map(|(l, rx)| matches!(rx.recv_timeout(std::time::Duration::from_secs(2)), Ok(true)).then_some(l))
+            .collect()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = app;
+        Vec::new()
+    }
+}
+
 #[tauri::command]
 fn close_tab(app: AppHandle, label: String) {
     if let Some(w) = app.get_webview(&label) {
@@ -879,7 +915,7 @@ fn main() {
             open_tab, show_tab, close_tab, go, nav, set_zoom, set_panel, load_state, save_state,
             get_settings, set_settings, restart, pick_book, file_url, read_book,
             chrome_bookmarks, pick_bookmarks_file, merger_post, merger_allow, merger_start, merger_pick_dir, launch_file, make_default, is_default,
-            cancel_download, open_download, open_downloads_folder
+            cancel_download, open_download, open_downloads_folder, tabs_playing_audio
         ])
         .setup(|app| {
             let handle = app.handle().clone();

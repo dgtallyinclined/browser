@@ -57,6 +57,7 @@ button{background:none;border:0;cursor:pointer}
 .tab .x{width:20px;height:20px;border-radius:5px;display:grid;place-items:center;color:var(--mut);font-size:15px;flex:none}
 .tab .x:hover{background:var(--line)}
 .dot{width:7px;height:7px;border-radius:50%;background:var(--c);flex:none}
+.awake .dot{box-shadow:0 0 0 2px var(--bg),0 0 0 3.5px currentColor}
 .zz .dot{background:none;box-shadow:inset 0 0 0 1.5px var(--mut)}
 .loading .dot{animation:pulse 1s infinite}
 @keyframes pulse{50%{opacity:.25}}
@@ -230,7 +231,7 @@ const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&
 const COLS=['spruce','terra','dusk','ochre','olive','walnut','heather'];
 const ZS=[50,67,75,80,90,100,110,125,150,175,200];
 let S={groups:[{id:1,name:'Work',col:'spruce'},{id:2,name:'Personal',col:'dusk'}],tabs:[],active:null,zoom:{},books:[],next:1,curGroup:1,bmGroup:{}};
-const VERSION='2.0.0',RELEASES='https://api.github.com/repos/dgtallyinclined/browser/releases/latest';
+let VERSION='2.0.2';const RELEASES='https://api.github.com/repos/dgtallyinclined/browser/releases/latest';
 let newer=null;
 let settings={tnr:true,claude:false,sleep_minutes:5,theme:'auto',merger:false,merger_dir:''},saved=null,bmQuery='',mergerState=null;
 const opened=new Set();
@@ -272,6 +273,7 @@ async function wake(t){
 }
 
 async function activate(label){
+  const prev=tab(S.active);if(prev)prev.seen=Date.now();
   const t=tab(label);
   S.active=t?label:null;
   if(t){t.seen=Date.now();S.curGroup=t.group;grp(t.group).last=label;await wake(t);await invoke('show_tab',{label})}
@@ -292,9 +294,13 @@ async function sleepTab(t){
   await invoke('close_tab',{label:t.label});opened.delete(t.label);t.asleep=true;
 }
 
-setInterval(()=>{
+// Tabs kept awake by you (right-click a tab) and tabs playing sound (a video, music) never sleep.
+setInterval(async()=>{
   const lim=settings.sleep_minutes*60000,now=Date.now();
-  S.tabs.forEach(t=>{if(t.label!==S.active&&t.kind!=='claude'&&!t.asleep&&!dlTabs().has(t.label)&&now-t.seen>lim)sleepTab(t).then(render)});
+  const due=S.tabs.filter(t=>t.label!==S.active&&t.kind!=='claude'&&!t.awake&&!t.asleep&&!dlTabs().has(t.label)&&now-t.seen>lim);
+  if(!due.length)return;
+  let sound=[];try{sound=await invoke('tabs_playing_audio')}catch{}
+  due.forEach(t=>{if(sound.includes(t.label))t.seen=now;else sleepTab(t).then(render)});
 },30000);
 
 let panelMode='settings';
@@ -308,7 +314,7 @@ function render(){
     return renaming===g.id?`<span class="pill on" style="--c:var(--${g.col})"><input id="renIn" value="${esc(g.name)}"></span>`
       :`<button class="pill ${g.id===cg?'on':''}" data-g="${g.id}" style="--c:var(--${g.col})" title="${esc(g.name)}: click to switch, double-click to rename">${esc(g.name)}${g.id!==cg&&n?`<small>${n}</small>`:''}${S.groups.length>1?`<i class="gx" data-delg="${g.id}" title="Remove ${esc(g.name)} (its tabs and bookmarks move to another group)">&times;</i>`:''}</button>`}).join('');
   const tabs=S.tabs.filter(t=>t.group===cg).map(t=>
-      `<div draggable="true" class="tab ${t.label===S.active?'act':''} ${t.asleep?'zz':''} ${t.loading?'loading':''}" data-t="${esc(t.label)}" title="${esc(t.title)}${t.asleep?' (asleep)':''}"><i class="dot"></i><span>${esc(t.kind==='claude'?'Claude: '+t.title:t.title)}</span><button class="x" data-x="${esc(t.label)}" title="Close">&times;</button></div>`).join('');
+      `<div draggable="true" class="tab ${t.label===S.active?'act':''} ${t.asleep?'zz':''} ${t.awake?'awake':''} ${t.loading?'loading':''}" data-t="${esc(t.label)}" title="${esc(t.title)}${t.asleep?' (asleep)':''}${t.awake?' (kept awake: right-click to change)':''}"><i class="dot"></i><span>${esc(t.kind==='claude'?'Claude: '+t.title:t.title)}</span><button class="x" data-x="${esc(t.label)}" title="Close">&times;</button></div>`).join('');
   $('tabs').innerHTML=`<div class="pills">${pills}<button class="pill add" id="addGroup" title="Add a group">+</button></div><div class="tabrow" style="--c:var(--${grp(cg).col})">${tabs}<button class="addtab" id="newTabBtn" title="New tab (Ctrl+T)">+</button></div>`;
   if(renaming){const i=$('renIn');if(i){i.focus();i.select()}}
   $('url').value=a?(a.kind==='epub'?a.title:(a.url==='about:blank'?'':a.url)):'';
@@ -452,6 +458,11 @@ const closeMenu=()=>{$('menu').hidden=true};
 document.addEventListener('mousedown',e=>{if(!e.target.closest('#menu'))closeMenu()});
 $('start').addEventListener('scroll',closeMenu);
 document.addEventListener('contextmenu',e=>{
+  const tb=e.target.closest('#tabs .tab[data-t]');
+  if(tb){const t=tab(tb.dataset.t);if(!t)return;e.preventDefault();
+    return menu(e.clientX,e.clientY,[
+      {label:t.awake?'Let this tab sleep when unused':'Keep this tab running in the background',run:()=>{t.awake=!t.awake;if(t.awake)t.seen=Date.now();render();persist();status(t.awake?'This tab will keep running and will not reload.':'This tab can sleep again when unused.')}},
+      '-',{label:'Close tab',warn:1,run:()=>closeTab(t.label)}])}
   const ic=e.target.closest('#startBm .ic[data-id]'),bk=e.target.closest('#startBooks .bk');
   if(!ic&&!bk)return;
   e.preventDefault();
@@ -839,6 +850,7 @@ addEventListener('focus',()=>{if(panelOpen)renderPanel()});
 function isNewer(a,b){const p=s=>String(s).split('.').map(n=>parseInt(n)||0),x=p(a),y=p(b);
   for(let i=0;i<3;i++){if((x[i]||0)!==(y[i]||0))return (x[i]||0)>(y[i]||0)}return false}
 async function checkUpdate(){
+  try{VERSION=await window.__TAURI__.app.getVersion()}catch{}
   try{const r=await fetch(RELEASES);if(!r.ok)return;
     const j=await r.json(),v=String(j.tag_name||'').replace(/^v/,'');
     if(isNewer(v,VERSION)&&/^https:\/\/github\.com\//.test(j.html_url||'')){newer={v,url:j.html_url};render()}}catch{}
