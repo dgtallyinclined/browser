@@ -29,7 +29,7 @@ Browser was called Lean Browser up to version 1.10. Version 2.0 is the same app 
 - **Tab groups.** Colour-coded groups such as Work and Personal. Click a group to fold it; double-click or right-click to rename.
 - **Bookmarks as icons** on the start page, with folders and a search box. Import from Chrome in one click, or from a bookmarks file exported by any browser.
 - **Ads and trackers blocked.** Common ad slots, cookie banners and sign-up pop-ups are hidden.
-- **Sleeping tabs.** Tabs you have not looked at for a few minutes use no memory and wake when clicked.
+- **Sleeping tabs.** Tabs you have not looked at for a few minutes use no memory and wake when clicked. Tabs playing sound never sleep, and you can right-click any tab and choose **Keep this tab running in the background** so it never sleeps or reloads.
 - **Book reader.** Opens EPUB books in its own reader (chapters, arrow-key page turning, width and text size, remembers your page) and PDFs in the built-in viewer. Can open PDFs and EPUBs from File Explorer.
 - **Downloads with a progress bar.** The file name, percent, speed and time left show at the bottom of the window, with Cancel. The download button at the top opens a short list of recent downloads with **Open** and **Show in folder**.
 - **Light and dark**, or follow Windows.
