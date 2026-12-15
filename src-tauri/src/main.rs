@@ -403,6 +403,98 @@ fn open_downloads_folder(app: AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+// ---- Uploads.
+// WebView2 has no upload events, so a small script in each page (UPLOAD_JS) watches
+// the ways a site sends files: XMLHttpRequest (real progress), fetch (start and end
+// only) and plain forms (start, then the next page). It posts a short note to the
+// browser, which passes it to the bar. Notes that are not ours are ignored.
+#[cfg(windows)]
+fn hook_uploads(app: &AppHandle, wv: &tauri::Webview) {
+    let (app, tab) = (app.clone(), wv.label().to_string());
+    let _ = wv.with_webview(move |pw| unsafe {
+        let Ok(core) = pw.controller().CoreWebView2() else { return };
+        let mut token = Default::default();
+        let _ = core.add_WebMessageReceived(
+            &webview2_com::WebMessageReceivedEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else { return Ok(()) };
+                let mut json = windows::core::PWSTR::null();
+                args.WebMessageAsJson(&mut json)?;
+                let json = webview2_com::take_pwstr(json);
+                if json.len() > 4096 || !json.contains("__browserUpload") {
+                    return Ok(());
+                }
+                if let Ok(serde_json::Value::Object(mut m)) = serde_json::from_str::<serde_json::Value>(&json) {
+                    if let Some(msg @ serde_json::Value::Object(_)) = m.remove("__browserUpload") {
+                        let _ = app.emit_to("chrome", "upload", (tab.clone(), msg));
+                    }
+                }
+                Ok(())
+            })),
+            &mut token,
+        );
+    });
+}
+#[cfg(not(windows))]
+fn hook_uploads(_app: &AppHandle, _wv: &tauri::Webview) {}
+
+// Stop an upload the page started with XMLHttpRequest (the only kind a page can stop cleanly).
+#[tauri::command]
+fn cancel_upload(app: AppHandle, tab: String, id: String) {
+    if let Some(wv) = app.get_webview(&tab) {
+        let id = serde_json::Value::String(id);
+        let _ = wv.eval(format!("window.__browserUpCancel&&window.__browserUpCancel({id})"));
+    }
+}
+
+// Runs in every page and frame. Only bodies that carry a file (or 64 KB or more of
+// raw data) count as uploads, so ordinary page traffic is left alone. Frames pass
+// their notes to the top page, which hands them to the browser.
+const UPLOAD_JS: &str = r#"(()=>{if(window.__browserUp)return;Object.defineProperty(window,'__browserUp',{value:1});
+const TOP=window.top===window,D=Math.random().toString(36).slice(2,10),MIN=65536;let N=0;
+const tell=m=>{try{window.chrome.webview.postMessage({__browserUpload:m})}catch(e){}};
+const post=m=>{m.d=D;m.f=TOP?1:0;try{if(TOP)tell(m);else window.top.postMessage({__browserUpload:m},'*')}catch(e){}};
+if(TOP)addEventListener('message',e=>{const m=e.data&&e.data.__browserUpload;if(m&&typeof m==='object'&&e.source!==window){m.f=0;tell(m)}});
+const host=u=>{try{return new URL(u,location.href).host}catch(e){return ''}};
+const same=u=>{try{return new URL(u,location.href).origin===location.origin}catch(e){return false}};
+const info=b=>{try{if(!b)return null;
+ if(b instanceof File)return {s:b.size,n:b.name};
+ if(b instanceof Blob)return b.size>=MIN?{s:b.size,n:''}:null;
+ if(b instanceof FormData){let s=0,f=0;const n=[];for(const [,v] of b){if(v instanceof Blob){if(v.size){f=1;s+=v.size;if(v.name&&v.name!=='blob')n.push(v.name)}}else s+=String(v).length}return f&&(n.length||s>=MIN)?{s,n:n.join(', ')}:null}
+ if(b instanceof ArrayBuffer||ArrayBuffer.isView(b))return b.byteLength>=MIN?{s:b.byteLength,n:''}:null;
+ if(typeof b==='string')return b.length>=1048576?{s:b.length,n:''}:null}catch(e){}return null};
+const live=new Map();
+Object.defineProperty(window,'__browserUpCancel',{value:id=>{const x=live.get(id);if(x){x.__bu_c=1;x.abort()}}});
+const XP=XMLHttpRequest.prototype,xOpen=XP.open,xSend=XP.send,UP=XMLHttpRequestUpload.prototype,uAdd=UP.addEventListener;
+UP.addEventListener=function(t){if(t==='progress'||t==='load'||t==='loadstart')this.__bu_l=1;return uAdd.apply(this,arguments)};
+XP.open=function(m,u){this.__bu_u=String(u);return xOpen.apply(this,arguments)};
+XP.send=function(b){const f=info(b);if(f){const x=this,id=D+'.'+(++N);let last=0,done=false;
+ // Listening to upload progress makes a cross-site request ask permission first, which some
+ // servers refuse. So progress is read only from the same site, or where the site listens itself.
+ const watch=same(x.__bu_u)||x.upload.__bu_l||x.upload.onprogress;
+ post({t:'start',i:id,s:f.s,n:f.n,k:watch?'xhr':'fetch',h:host(x.__bu_u)});live.set(id,x);
+ if(watch){uAdd.call(x.upload,'progress',e=>{const now=Date.now();if(now-last<250)return;last=now;post({t:'prog',i:id,l:e.loaded,s:e.lengthComputable?e.total:f.s})});
+  uAdd.call(x.upload,'load',()=>post({t:'sent',i:id}))}
+ x.addEventListener('loadend',()=>{if(done)return;done=true;live.delete(id);post({t:'end',i:id,ok:x.status>=200&&x.status<400,w:x.__bu_c?'cancelled':x.status?'the site answered '+x.status:'connection lost'})})}
+ return xSend.apply(this,arguments)};
+const F=window.fetch;
+if(F)window.fetch=function(input,init){const f=info(init&&init.body);if(!f)return F.apply(this,arguments);
+ const id=D+'.'+(++N),u=typeof input==='string'||input instanceof URL?String(input):input&&input.url;
+ post({t:'start',i:id,s:f.s,n:f.n,k:'fetch',h:host(u)});
+ const p=F.apply(this,arguments);
+ p.then(r=>post({t:'end',i:id,ok:r.ok,w:'the site answered '+r.status}),e=>post({t:'end',i:id,ok:false,w:e&&e.name==='AbortError'?'cancelled':'connection lost'}));
+ return p};
+const form=fm=>{if(!(fm instanceof HTMLFormElement)||(fm.method||'').toLowerCase()!=='post')return;let s=0;const n=[];
+ for(const el of fm.querySelectorAll('input[type=file]'))for(const f of el.files||[]){s+=f.size;n.push(f.name)}
+ if(!n.length)return;const id=D+'.'+(++N);post({t:'start',i:id,s,n:n.join(', '),k:'form',h:host(fm.action)});
+ const tg=fm.target;if(tg&&!/^_(self|top|parent|blank)$/.test(tg)){const fr=document.querySelector('iframe[name="'+CSS.escape(tg)+'"]');if(fr)fr.addEventListener('load',()=>post({t:'end',i:id,ok:true}),{once:true})}};
+addEventListener('submit',e=>{if(!e.defaultPrevented)form(e.target)});
+const fSubmit=HTMLFormElement.prototype.submit;HTMLFormElement.prototype.submit=function(){form(this);return fSubmit.apply(this,arguments)};
+const pick=fs=>{if(!fs||!fs.length)return;let s=0;const n=[];for(const f of fs){s+=f.size;n.push(f.name)}post({t:'pick',s,c:n.length,n:n.slice(0,3).join(', ')+(n.length>3?' and '+(n.length-3)+' more':'')})};
+addEventListener('change',e=>{const el=e.composedPath()[0];if(el&&el.type==='file')pick(el.files)},true);
+addEventListener('drop',e=>pick(e.dataTransfer&&e.dataTransfer.files),true);
+addEventListener('pagehide',()=>post({t:'gone'}));
+})();"#;
+
 #[cfg(not(windows))]
 fn tune_webview(_wv: &tauri::Webview, _active: bool, _block_ads: bool) {}
 
@@ -431,7 +523,7 @@ fn page_script(tnr: bool) -> String {
          iframe[src*='doubleclick'],iframe[src*='googlesyndication'],[id*='taboola'],[class*='taboola'],[class*='outbrain'],\
          [id*='onetrust-banner'],#credential_picker_container,[class*='newsletter-popup'],[class*='signup-modal']{display:none!important}";
     let tnr_css = if tnr { TNR_CSS } else { "" };
-    format!("(()=>{{const css={css:?},tnr={tnr_css:?};{PAGE_JS}}})();")
+    format!("(()=>{{const css={css:?},tnr={tnr_css:?};{PAGE_JS}}})();{UPLOAD_JS}")
 }
 
 // Times New Roman for reading text only: article paragraphs and the headings,
@@ -497,6 +589,7 @@ async fn open_tab(app: AppHandle, label: String, url: String, active: bool) -> R
     tune_webview(&wv, active, label.starts_with("tab-"));
     if label.starts_with("tab-") {
         hook_downloads(&app, &wv);
+        hook_uploads(&app, &wv);
     }
     if active {
         app.state::<Mutex<Ui>>().lock().unwrap().active = Some(label);
@@ -915,7 +1008,7 @@ fn main() {
             open_tab, show_tab, close_tab, go, nav, set_zoom, set_panel, load_state, save_state,
             get_settings, set_settings, restart, pick_book, file_url, read_book,
             chrome_bookmarks, pick_bookmarks_file, merger_post, merger_allow, merger_start, merger_pick_dir, launch_file, make_default, is_default,
-            cancel_download, open_download, open_downloads_folder, tabs_playing_audio
+            cancel_download, cancel_upload, open_download, open_downloads_folder, tabs_playing_audio
         ])
         .setup(|app| {
             let handle = app.handle().clone();
