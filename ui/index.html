@@ -147,6 +147,13 @@ button{background:none;border:0;cursor:pointer}
 .track i{display:block;height:100%;width:var(--p,0%);background:var(--spruce);border-radius:3px;transition:width .25s}
 .track.unk i{width:30%;animation:slide 1.2s linear infinite}
 @keyframes slide{from{transform:translateX(-100%)}to{transform:translateX(340%)}}
+.stdl .arrow{font-style:normal;color:var(--spruce);font-weight:700}
+.stdl .bad{color:var(--terra)}
+#stUp{flex:0 1 640px}
+#stLeft{overflow:hidden;text-overflow:ellipsis;flex:0 1 auto}
+#stUp .tx{overflow:hidden;text-overflow:ellipsis;flex:0 1 auto}
+#stUp .link,#stUp .arrow{flex:none}
+.track.bad i{background:var(--terra)}
 .dl{padding:8px;border-radius:8px}
 .dl:hover{background:var(--soft)}
 .dl .nm{display:flex;align-items:center;gap:6px;font-size:15px}
@@ -217,7 +224,7 @@ button{background:none;border:0;cursor:pointer}
 
 <div class="menu" id="menu" hidden></div>
 
-<div class="status"><span id="stLeft"></span><span class="stdl" id="stDl" hidden></span><span id="stRight"></span></div>
+<div class="status"><span id="stLeft"></span><span class="stdl" id="stDl" hidden></span><span class="stdl" id="stUp" hidden></span><span id="stRight"></span></div>
 
 <script src="vendor/jszip.min.js"></script>
 <script src="vendor/epub.min.js"></script>
@@ -231,7 +238,7 @@ const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&
 const COLS=['spruce','terra','dusk','ochre','olive','walnut','heather'];
 const ZS=[50,67,75,80,90,100,110,125,150,175,200];
 let S={groups:[{id:1,name:'Work',col:'spruce'},{id:2,name:'Personal',col:'dusk'}],tabs:[],active:null,zoom:{},books:[],next:1,curGroup:1,bmGroup:{}};
-let VERSION='2.0.2';const RELEASES='https://api.github.com/repos/dgtallyinclined/browser/releases/latest';
+let VERSION='2.1.0';const RELEASES='https://api.github.com/repos/dgtallyinclined/browser/releases/latest';
 let newer=null;
 let settings={tnr:true,claude:false,sleep_minutes:5,theme:'auto',merger:false,merger_dir:''},saved=null,bmQuery='',mergerState=null;
 const opened=new Set();
@@ -283,7 +290,7 @@ async function activate(label){
 
 async function closeTab(label){
   const i=S.tabs.findIndex(t=>t.label===label);if(i<0)return;
-  if(opened.has(label)){if(dlTabs().has(label)){closeLater.add(label);if(S.active===label)await invoke('show_tab',{label:'none'})}else{await invoke('close_tab',{label});opened.delete(label)}}
+  if(opened.has(label)){if(busyTabs().has(label)){closeLater.add(label);if(S.active===label)await invoke('show_tab',{label:'none'})}else{await invoke('close_tab',{label});opened.delete(label)}}
   const gid=S.tabs[i].group,same=S.tabs.filter(t=>t.group===gid),j=same.findIndex(t=>t.label===label);
   S.tabs.splice(i,1);
   if(S.active===label){const n=same[j+1]||same[j-1];await activate(n?n.label:null)}else{render();persist()}
@@ -297,7 +304,7 @@ async function sleepTab(t){
 // Tabs kept awake by you (right-click a tab) and tabs playing sound (a video, music) never sleep.
 setInterval(async()=>{
   const lim=settings.sleep_minutes*60000,now=Date.now();
-  const due=S.tabs.filter(t=>t.label!==S.active&&t.kind!=='claude'&&!t.awake&&!t.asleep&&!dlTabs().has(t.label)&&now-t.seen>lim);
+  const due=S.tabs.filter(t=>t.label!==S.active&&t.kind!=='claude'&&!t.awake&&!t.asleep&&!busyTabs().has(t.label)&&now-t.seen>lim);
   if(!due.length)return;
   let sound=[];try{sound=await invoke('tabs_playing_audio')}catch{}
   due.forEach(t=>{if(sound.includes(t.label))t.seen=now;else sleepTab(t).then(render)});
@@ -823,10 +830,95 @@ listen('download',({payload:p})=>{
     const rec={k:d.k,path:d.path,url:d.url,state:d.state,total:d.state==='done'?(d.total>0?d.total:d.received):d.total,received:d.received,when:now};
     S.dl=[rec,...(S.dl||[])].slice(0,30);persist();
     dlFlash=rec;clearTimeout(dlFlashT);dlFlashT=setTimeout(()=>{dlFlash=null;renderDlBar()},10000);
-    if(closeLater.has(d.tab)&&!dlTabs().has(d.tab)){closeLater.delete(d.tab);invoke('close_tab',{label:d.tab});opened.delete(d.tab)}
+    if(closeLater.has(d.tab)&&!busyTabs().has(d.tab)){closeLater.delete(d.tab);invoke('close_tab',{label:d.tab});opened.delete(d.tab)}
   }
   renderDlBar();renderDownloads();
 });
+// ---- Uploads. Each page reports the files it sends (see UPLOAD_JS in main.rs); one upload
+// per tab is shown in the status bar, next to downloads, in the same style.
+// "xhr" uploads report bytes as they go; "fetch" and "form" uploads only say when they start
+// and end, so their bar slides instead of filling and they are never called stalled.
+const ups=new Map(),picks=new Map();let upFlash=null,upFlashT;
+function upTabs(){return new Set(ups.keys())}
+const busyTabs=()=>new Set([...dlTabs(),...upTabs()]);
+function upNums(u){
+  const rs=[...u.reqs.values()],act=rs.reduce((a,r)=>a+r.s,0),moving=rs.reduce((a,r)=>a+(r.k==='xhr'?r.l:0),0);
+  let total=u.done+act;
+  // Big files are often sent in pieces; the size of the files you picked gives the real total.
+  const byPick=!!u.pick&&u.pick.s>=total*0.9;if(byPick)total=Math.max(total,u.pick.s);
+  const sent=Math.min(u.done+moving,total),measured=rs.every(r=>r.k==='xhr')||(byPick&&u.done>0);
+  return {sent,total,measured,rs};
+}
+function upLine(u){
+  const now=Date.now(),{sent,total,measured,rs}=upNums(u),idle=Math.round((now-u.moved)/1000);
+  if(!navigator.onLine)return {txt:'No internet connection · upload stalled',bad:1};
+  const parts=[];
+  if(measured&&total>0){const pct=Math.min(99,Math.floor(sent*100/total));
+    parts.push(pct+'% · '+size(sent)+' of '+size(total)+' sent',size(total-sent)+' left');
+    if(u.speed>1&&idle<5)parts.push(size(u.speed)+'/s',left((total-sent)/u.speed))}
+  else parts.push('Sending '+size(total),'this site does not report progress');
+  if(rs.length&&rs.every(r=>r.sent))return {txt:'All sent · waiting for the site to confirm ('+idle+' s)'};
+  if(rs.some(r=>r.k==='xhr'&&!r.sent)&&idle>=15)return {txt:'Stalled: nothing sent for '+(idle<120?idle+' s':Math.round(idle/60)+' min')+' · '+parts[0],bad:1};
+  if(!measured&&idle>=10)parts.push('still working ('+(idle<120?idle+' s':Math.round(idle/60)+' min')+')');
+  return {txt:parts.filter(Boolean).join(' · ')};
+}
+function renderUpBar(){
+  const el=$('stUp'),us=[...ups.values()];
+  if(us.length){
+    const u=us[us.length-1],{sent,total,measured}=upNums(u),l=upLine(u),t=tab(u.tab);
+    const name=u.name||(u.pick&&u.pick.n)||'Upload',canCancel=[...u.reqs.values()].some(r=>r.k==='xhr'&&r.f);
+    el.innerHTML=`<em class="arrow">&uarr;</em><b title="${esc(name)}${u.host?' to '+esc(u.host):''}${t?' (tab: '+esc(t.title||'')+')':''}">${esc(name)}</b>`+
+      `<span class="track ${measured&&total>0?'':'unk'}${l.bad?' bad':''}" style="--p:${measured&&total>0?sent*100/total:0}%"><i></i></span>`+
+      `<span class="tx${l.bad?' bad':''}" title="${esc(l.txt)}">${esc(l.txt)}${us.length>1?' · '+(us.length-1)+' more':''}</span>`+
+      (canCancel?`<button class="link" data-upcancel="${esc(u.tab)}">Cancel</button>`:'');
+    el.hidden=false;
+  }else if(upFlash){
+    const u=upFlash;
+    el.innerHTML=`<em class="arrow">&uarr;</em><b>${esc(u.name)}</b><span class="tx${u.ok?'':' bad'}">${u.ok?'uploaded · '+size(u.total):esc(u.why)}</span>`;
+    el.hidden=false;
+  }else el.hidden=true;
+}
+function upFinish(u){
+  ups.delete(u.tab);picks.delete(u.tab);
+  const failed=u.fails.length&&u.oks===0;
+  upFlash={name:u.name||(u.pick&&u.pick.n)||'Upload',ok:!failed,total:u.done,
+    why:failed?(u.fails[0]==='cancelled'?'upload cancelled':'upload did not finish: '+u.fails[0]):''};
+  clearTimeout(upFlashT);upFlashT=setTimeout(()=>{upFlash=null;renderUpBar()},failed?20000:10000);
+  if(closeLater.has(u.tab)&&!busyTabs().has(u.tab)){closeLater.delete(u.tab);invoke('close_tab',{label:u.tab});opened.delete(u.tab)}
+}
+function upEnd(u,id,ok,why){
+  const r=u.reqs.get(id);if(!r)return;u.reqs.delete(id);u.moved=Date.now();
+  if(ok){u.done+=r.s;u.oks++}else u.fails.push(why||'connection lost');
+  // Wait a moment: sites that send in pieces start the next piece straight away.
+  clearTimeout(u.wait);if(!u.reqs.size)u.wait=setTimeout(()=>{if(!u.reqs.size&&ups.get(u.tab)===u){upFinish(u);renderUpBar()}},3000);
+}
+listen('upload',({payload:[tabLabel,m]})=>{
+  if(!m||typeof m!=='object')return;const now=Date.now(),num=x=>Math.max(0,+x||0),txt=x=>String(x||'').slice(0,200);
+  if(m.t==='pick'){picks.set(tabLabel,{s:num(m.s),n:txt(m.n),when:now});return}
+  let u=ups.get(tabLabel);
+  if(m.t==='start'){
+    if(!u){const p=picks.get(tabLabel);
+      u={tab:tabLabel,reqs:new Map(),done:0,oks:0,fails:[],t0:now,moved:now,lb:0,lt:now,speed:0,name:'',host:'',pick:p&&now-p.when<600000?p:null};ups.set(tabLabel,u)}
+    clearTimeout(u.wait);
+    u.reqs.set(String(m.i),{s:num(m.s),l:0,k:['xhr','fetch','form'].includes(m.k)?m.k:'fetch',f:!!m.f,d:String(m.d),sent:false});
+    if(!u.name&&m.n)u.name=txt(m.n);if(!u.host)u.host=txt(m.h);u.moved=now;
+  }else if(!u)return;
+  else if(m.t==='prog'){const r=u.reqs.get(String(m.i));if(r){const l=num(m.l);if(l>r.l)u.moved=now;r.l=l;if(num(m.s))r.s=num(m.s)}}
+  else if(m.t==='sent'){const r=u.reqs.get(String(m.i));if(r){r.l=r.s;r.sent=true;u.moved=now}}
+  else if(m.t==='end')upEnd(u,String(m.i),!!m.ok,txt(m.w));
+  else if(m.t==='gone'){for(const [id,r] of [...u.reqs])if(r.d===String(m.d)&&r.k!=='form')upEnd(u,id,false,'the page was closed or reloaded')}
+  if(u&&ups.get(tabLabel)===u){const{sent}=upNums(u),dt=(now-u.lt)/1000;
+    if(dt>=0.5){const inst=Math.max(0,(sent-u.lb)/dt);u.speed=u.speed?u.speed*0.7+inst*0.3:inst;u.lt=now;u.lb=sent}}
+  renderUpBar();
+});
+// A form upload ends when the next page has loaded.
+listen('tab-url',({payload:[label,,state]})=>{const u=ups.get(label);if(!u||state!=='done')return;
+  for(const [id,r] of [...u.reqs])if(r.k==='form')upEnd(u,id,true);renderUpBar()});
+// Keeps "stalled" and "waiting" counts current while an upload is on.
+setInterval(()=>{if(ups.size)renderUpBar()},1000);
+addEventListener('online',renderUpBar);addEventListener('offline',renderUpBar);
+$('stUp').onclick=e=>{const b=e.target.closest('[data-upcancel]');if(!b)return;const u=ups.get(b.dataset.upcancel);if(!u)return;
+  for(const [id,r] of u.reqs)if(r.k==='xhr'&&r.f)invoke('cancel_upload',{tab:u.tab,id})};
 const dlRec=k=>(S.dl||[]).find(d=>d.k===k);
 document.addEventListener('click',e=>{
   const b=e.target.closest('[data-dlcancel],[data-dlopen],[data-dlshow],[data-dldel]');if(!b)return;
