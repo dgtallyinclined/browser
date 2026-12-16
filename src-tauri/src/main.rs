@@ -613,7 +613,14 @@ async fn open_tab(app: AppHandle, label: String, url: String, active: bool) -> R
             let state = if p.event() == PageLoadEvent::Finished { "done" } else { "loading" };
             let _ = a2.emit_to("chrome", "tab-url", (l2.clone(), p.url().to_string(), state));
         })
-        .on_new_window(move |u, _| {
+        .on_new_window(move |u, features| {
+            // Sign-in pop-ups (Microsoft, Google...) must stay linked to the page that
+            // opened them, or the page never hears back. Everything else opens as a tab.
+            if is_popup(&u, &features) {
+                if let Some(window) = popup_window(&a3, &u, features) {
+                    return NewWindowResponse::Create { window };
+                }
+            }
             let _ = a3.emit_to("chrome", "new-tab", (l3.clone(), u.to_string()));
             NewWindowResponse::Deny
         });
@@ -633,6 +640,43 @@ async fn open_tab(app: AppHandle, label: String, url: String, active: bool) -> R
     }
     layout(&app);
     Ok(())
+}
+
+// A page asked for a real pop-up window: a sign-in page, a sized window
+// (window.open with width/height), or a blank window the page fills in itself
+// (Microsoft's sign-in library opens about:blank first). Plain "open in new tab"
+// links have none of these and stay tabs.
+fn is_popup(url: &url::Url, features: &tauri::webview::NewWindowFeatures) -> bool {
+    const SIGN_IN: [&str; 7] = [
+        "login.microsoftonline.com", "login.live.com", "login.microsoft.com", "login.windows.net",
+        "accounts.google.com", "appleid.apple.com", "auth0.com",
+    ];
+    let host = url.host_str().unwrap_or("");
+    let path = url.path().to_ascii_lowercase();
+    url.as_str() == "about:blank"
+        || features.size().is_some()
+        || SIGN_IN.iter().any(|h| host == *h || host.ends_with(&format!(".{h}")))
+        || path.contains("/oauth") || path.contains("/authorize")
+}
+
+static POPUPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+// A small window of its own that shares cookies and sign-ins with the tabs.
+// The page can talk to it and close it, as in Edge or Chrome.
+fn popup_window(app: &AppHandle, url: &url::Url, features: tauri::webview::NewWindowFeatures) -> Option<tauri::WebviewWindow> {
+    let n = POPUPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let sized = features.size().is_some();
+    let blank: url::Url = "about:blank".parse().ok()?;
+    let mut b = tauri::WebviewWindowBuilder::new(app, format!("popup-{n}"), WebviewUrl::External(blank))
+        .title(url.host_str().unwrap_or("Sign in"))
+        .window_features(features)
+        .on_document_title_changed(|w, title| {
+            let _ = w.set_title(&title);
+        });
+    if !sized {
+        b = b.inner_size(520.0, 680.0).center();
+    }
+    b.build().ok()
 }
 
 fn urlencode(s: &str) -> String {
