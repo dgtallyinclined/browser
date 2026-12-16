@@ -393,13 +393,13 @@ fn explorer_app() -> Option<PathBuf> {
 }
 
 // Show a folder: in our Explorer app when it is set to open folders, else in Windows File
-// Explorer. `select` is a file inside it to highlight (Windows File Explorer only; our app
-// opens the folder that holds it).
+// Explorer. `select` is a file inside it to highlight.
 fn show_folder(dir: &std::path::Path, select: Option<&std::path::Path>) -> Result<(), String> {
     #[cfg(windows)]
     {
         if let Some(exe) = explorer_app() {
-            if std::process::Command::new(exe).arg(dir).spawn().is_ok() {
+            // Explorer 0.28.3 and later open the folder with a given file selected.
+            if std::process::Command::new(exe).arg(select.unwrap_or(dir)).spawn().is_ok() {
                 return Ok(());
             }
         }
