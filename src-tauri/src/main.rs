@@ -375,23 +375,61 @@ fn cancel_download(app: AppHandle, id: u32) {
     let _ = (app, id);
 }
 
-// Open a finished download with its usual program, or show it in File Explorer.
+// Our own Explorer app, when its "Open folders with Explorer" switch is on. That switch makes
+// "ExplorerApp" the default action for folders (HKCU\Software\Classes\Directory\shell), and the
+// action's command holds where Explorer is installed. Otherwise Windows File Explorer is used.
+#[cfg(windows)]
+fn explorer_app() -> Option<PathBuf> {
+    use winreg::{enums::HKEY_CURRENT_USER, RegKey};
+    let cu = RegKey::predef(HKEY_CURRENT_USER);
+    let default: String = cu.open_subkey(r"Software\Classes\Directory\shell").ok()?.get_value("").ok()?;
+    if default != "ExplorerApp" {
+        return None;
+    }
+    let cmd: String = cu.open_subkey(r"Software\Classes\Directory\shell\ExplorerApp\command").ok()?.get_value("").ok()?;
+    let exe = cmd.trim_start().strip_prefix('"')?.split('"').next()?;
+    let exe = PathBuf::from(exe);
+    exe.is_file().then_some(exe)
+}
+
+// Show a folder: in our Explorer app when it is set to open folders, else in Windows File
+// Explorer. `select` is a file inside it to highlight.
+fn show_folder(dir: &std::path::Path, select: Option<&std::path::Path>) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        if let Some(exe) = explorer_app() {
+            // Explorer 0.28.3 and later open the folder with a given file selected.
+            if std::process::Command::new(exe).arg(select.unwrap_or(dir)).spawn().is_ok() {
+                return Ok(());
+            }
+        }
+        use std::os::windows::process::CommandExt;
+        let mut cmd = std::process::Command::new("explorer.exe");
+        match select {
+            Some(f) => cmd.raw_arg(format!("/select,\"{}\"", f.display())),
+            None => cmd.raw_arg(format!("\"{}\"", dir.display())),
+        };
+        cmd.spawn().map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(windows))]
+    let _ = (dir, select);
+    Ok(())
+}
+
+// Open a finished download with its usual program, or show it in its folder.
 #[tauri::command]
 fn open_download(path: String, folder: bool) -> Result<(), String> {
     let p = std::path::Path::new(&path);
     if !p.is_file() {
         return Err("The file has been moved or deleted".into());
     }
+    if folder {
+        return show_folder(p.parent().unwrap_or(p), Some(p));
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        let mut cmd = std::process::Command::new("explorer.exe");
-        if folder {
-            cmd.raw_arg(format!("/select,\"{path}\""));
-        } else {
-            cmd.raw_arg(format!("\"{path}\""));
-        }
-        cmd.spawn().map_err(|e| e.to_string())?;
+        std::process::Command::new("explorer.exe").raw_arg(format!("\"{path}\"")).spawn().map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -399,8 +437,7 @@ fn open_download(path: String, folder: bool) -> Result<(), String> {
 #[tauri::command]
 fn open_downloads_folder(app: AppHandle) -> Result<(), String> {
     let dir = app.path().download_dir().map_err(|e| e.to_string())?;
-    std::process::Command::new("explorer.exe").arg(dir).spawn().map_err(|e| e.to_string())?;
-    Ok(())
+    show_folder(&dir, None)
 }
 
 // ---- Uploads.
