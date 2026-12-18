@@ -168,6 +168,21 @@ button{background:none;border:0;cursor:pointer}
 .dl .acts .link{font-size:13px;padding:2px 8px}
 .panhead{display:flex;align-items:center;justify-content:space-between;margin:0 0 6px}
 .panhead h3{margin:0!important}
+/* Glass look: the bars sit on the blurred window, pages and lists stay solid. Rust switches the blur and
+   tells us through the "glass" event; with glass off none of this applies and the app looks as it always did. */
+html.glass{color-scheme:dark;--bg:#262b29;--bar:transparent;--ink:#f6f2ea;--mut:#d2ccc0;--line:rgba(255,255,255,.22);--soft:rgba(255,255,255,.14);
+--spruce:#6fb0a9;--terra:#d88a73;--dusk:#8fa9c4;--heather:#ad9fb8;--ochre:#d6ad62;--olive:#a8aa6c;--walnut:#b08c70}
+html.glass,html.glass body{background:transparent}
+html.glass .addr,html.glass .tab.act{background:rgba(255,255,255,.14)}
+html.glass .pill.on{background:color-mix(in srgb,var(--c) 30%,transparent)}
+html.glass .start{background:var(--bg)}
+html.glass .panel{background:transparent}
+html.glass .panel .find,html.glass .panel select{background:rgba(255,255,255,.14)}
+html.glass .panel select option{background:#333a37;color:#f6f2ea}
+html.glass body:has(.panel.open) .start{left:min(300px,86vw)}
+html.glass .menu{background:#333a37;border-color:rgba(255,255,255,.22)}
+html.glass .sw i::after{background:#f6f2ea}
+html.glass .restart{color:#201d19}
 </style>
 </head>
 <body>
@@ -205,6 +220,7 @@ button{background:none;border:0;cursor:pointer}
   <p class="note" id="defaultNote" hidden></p>
   <div class="row"><span>Search with</span><select id="searchSel"></select></div>
   <div class="row"><span>Appearance</span><select id="themeSel"><option value="auto">Match Windows</option><option value="light">Light</option><option value="dark">Dark</option></select></div>
+  <p class="note" id="glassNote"></p>
   <button class="sw" id="swTnr">Show articles in Times New Roman<i></i></button>
   <button class="sw" id="swPick">Choose files to attach in Database<i></i></button>
   <p class="note">Attach and upload buttons open Database (your Explorer app) instead of Windows' Open box.</p>
@@ -242,7 +258,7 @@ const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&
 const COLS=['spruce','terra','dusk','ochre','olive','walnut','heather'];
 const ZS=[50,67,75,80,90,100,110,125,150,175,200];
 let S={groups:[{id:1,name:'Work',col:'spruce'},{id:2,name:'Personal',col:'dusk'}],tabs:[],active:null,zoom:{},books:[],next:1,curGroup:1,bmGroup:{}};
-let VERSION='2.1.1';const RELEASES='https://api.github.com/repos/dgtallyinclined/browser/releases/latest';
+let VERSION='2.4.0';const RELEASES='https://api.github.com/repos/dgtallyinclined/browser/releases/latest';
 let newer=null;
 let settings={tnr:true,claude:false,sleep_minutes:5,theme:'auto',merger:false,merger_dir:'',pick_db:true},saved=null,bmQuery='',mergerState=null;
 const opened=new Set();
@@ -937,6 +953,9 @@ $('dlClear').onclick=()=>{S.dl=[];persist();renderDownloads()};
 $('dlFolder').onclick=()=>invoke('open_downloads_folder').catch(err=>status(String(err)));
 
 listen('open-file',({payload})=>openArg(payload));
+// Glass look: Rust decides (shared setting, Battery saver, Windows transparency) and says so.
+function setGlass(on){document.documentElement.classList.toggle('glass',!!on);const n=$('glassNote');if(n)n.textContent=on?'Glass look is on. Switch it in Manager, Display tab.':'Glass look is off. Switch it in Manager, Display tab.'}
+listen('glass',({payload})=>setGlass(payload));invoke('glass_state').then(setGlass).catch(()=>{});
 $('defaultBtn').onclick=async()=>{
   try{await invoke('make_default');$('defaultNote').hidden=false;$('defaultNote').textContent='Windows Settings is open. Click "Set default" at the top of the Browser page.'}
   catch(e){status('Could not register Browser: '+e)}
@@ -967,7 +986,6 @@ listen('new-tab',({payload:[from,url]})=>{const f=tab(from);newTab(url,{group:f?
   if(S.active&&tab(S.active))await activate(S.active);else{S.active=null;render()}
   const f=await invoke('launch_file');if(f)openArg(f);
 })();
-}
 
 // ---- Website logins saved to Gateway (see LOGIN_JS in main.rs). No question is asked;
 // this note says what happened for 12 seconds and offers Undo.
@@ -979,6 +997,7 @@ listen('login-saved',({payload:m})=>{const el=$('stLogin');if(!m||m.result==='sa
   if(m.item&&(m.result==='added'||m.result==='updated')){const u=document.createElement('button');u.className='link';u.textContent='Undo';
     u.onclick=async()=>{try{await invoke('login_undo',{item:m.item});tx.textContent='undone';u.remove()}catch(e){tx.textContent=String(e)}};el.append(u)}
   el.hidden=false;clearTimeout(lt);lt=setTimeout(()=>{el.hidden=true},12000)})}
+}
 </script>
 </body>
 </html>
