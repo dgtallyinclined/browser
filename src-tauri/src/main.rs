@@ -184,11 +184,11 @@ fn tune_webview(wv: &tauri::Webview, active: bool, block_ads: bool) {
         if !block_ads {
             return;
         }
-        // Let WebView2 offer to save passwords and form details. It keeps them
-        // encrypted with the Windows account, the same way Edge does.
+        // Website passwords live in Gateway when it is installed (LOGIN_JS saves and fills them);
+        // only without Gateway does WebView2 keep them itself, the way Edge does.
         if let Ok(settings) = core.Settings() {
             if let Ok(s4) = settings.cast::<ICoreWebView2Settings4>() {
-                let _ = s4.SetIsPasswordAutosaveEnabled(true);
+                let _ = s4.SetIsPasswordAutosaveEnabled(!gateway_client::installed());
                 let _ = s4.SetIsGeneralAutofillEnabled(true);
             }
         }
@@ -489,6 +489,122 @@ fn hook_uploads(app: &AppHandle, wv: &tauri::Webview) {
 #[cfg(not(windows))]
 fn hook_uploads(_app: &AppHandle, _wv: &tauri::Webview) {}
 
+// ---- Website logins (Browser 2.3, with Gateway 0.8).
+// LOGIN_JS runs in the top page of every tab and sign-in pop-up. It tells Browser when you
+// submit a username and password ("save"), and asks for saved logins when a sign-in box
+// appears ("need"). Browser takes the website from WebView2 itself (never from the page),
+// saves straight into Gateway (no question, a notice with Undo) and fills only logins saved
+// for that website's main address. Only https pages (and this computer's own pages).
+#[cfg(windows)]
+fn hook_logins(app: &AppHandle, wv: &tauri::Webview) {
+    let (app, wv2) = (app.clone(), wv.clone());
+    let _ = wv.with_webview(move |pw| unsafe {
+        let Ok(core) = pw.controller().CoreWebView2() else { return };
+        let mut token = Default::default();
+        let _ = core.add_WebMessageReceived(
+            &webview2_com::WebMessageReceivedEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else { return Ok(()) };
+                let mut json = windows::core::PWSTR::null();
+                args.WebMessageAsJson(&mut json)?;
+                let json = webview2_com::take_pwstr(json);
+                if json.len() > 8192 || !json.contains("__browserLogin") { return Ok(()); }
+                let mut src = windows::core::PWSTR::null();
+                args.Source(&mut src)?;
+                let src = webview2_com::take_pwstr(src);
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(&json) else { return Ok(()) };
+                login_message(&app, &wv2, &src, &v["__browserLogin"]);
+                Ok(())
+            })),
+            &mut token,
+        );
+    });
+}
+#[cfg(not(windows))]
+fn hook_logins(_app: &AppHandle, _wv: &tauri::Webview) {}
+
+fn login_site_ok(src: &str) -> Option<url::Url> {
+    let u = url::Url::parse(src).ok()?;
+    let local = matches!(u.host_str(), Some("localhost") | Some("127.0.0.1"));
+    (u.scheme() == "https" || (u.scheme() == "http" && local)).then_some(u)
+}
+
+fn login_message(app: &AppHandle, wv: &tauri::Webview, src: &str, m: &serde_json::Value) {
+    let Some(u) = login_site_ok(src) else { return };
+    let gw = app.state::<gateway_client::Gateway>().inner().clone();
+    let (app, wv) = (app.clone(), wv.clone());
+    let origin = u.origin().ascii_serialization();
+    let host = u.host_str().unwrap_or("").to_string();
+    match m["t"].as_str() {
+        Some("need") => {
+            tauri::async_runtime::spawn(async move {
+                let Ok(list) = gw.logins(&origin).await else { return };
+                if list.is_empty() { return; }
+                // Fill only if the tab is still on the same website.
+                if wv.url().ok().and_then(|x| x.host_str().map(String::from)).as_deref() != Some(host.as_str()) { return; }
+                let data: Vec<_> = list.iter().map(|l| serde_json::json!({"username": l.username, "secret": l.secret})).collect();
+                let _ = wv.eval(format!("window.__browserFill&&window.__browserFill({})", serde_json::Value::Array(data)));
+            });
+        }
+        Some("save") => {
+            let user = m["u"].as_str().unwrap_or("").trim().chars().take(200).collect::<String>();
+            let pw = m["p"].as_str().unwrap_or("").to_string();
+            if pw.is_empty() || pw.len() > 512 { return; }
+            let tab = wv.label().to_string();
+            tauri::async_runtime::spawn(async move {
+                let site = host.trim_start_matches("www.").to_string();
+                let it = gateway_client::PutItem { key: String::new(), name: site.clone(), group: "logins".into(), username: user, secret: pw, website: origin, notes: String::new() };
+                let out = match gw.put_undoable(&it).await {
+                    Ok((result, item)) => serde_json::json!({"tab": tab, "site": site, "result": result, "item": item}),
+                    Err(e) if e.code == gateway_client::Code::NotInstalled => return,
+                    Err(e) => serde_json::json!({"tab": tab, "site": site, "result": "error", "message": e.banner()}),
+                };
+                let _ = app.emit_to("chrome", "login-saved", out);
+            });
+        }
+        _ => {}
+    }
+}
+
+#[tauri::command]
+async fn login_undo(app: AppHandle, item: String) -> Result<(), String> {
+    let gw = app.state::<gateway_client::Gateway>().inner().clone();
+    gw.undo(&item).await.map_err(|e| e.banner())
+}
+
+// Saves what you type on sign-in, sign-up and change-password pages, and fills saved logins.
+// Top page only. Passwords are never kept in the page beyond filling the box.
+const LOGIN_JS: &str = r#"(()=>{if(window.top!==window||window.__browserLogin)return;Object.defineProperty(window,'__browserLogin',{value:1});
+const say=m=>{try{window.chrome.webview.postMessage({__browserLogin:m})}catch(e){}};
+const vis=el=>el&&el.getClientRects().length>0&&!el.disabled&&!el.readOnly;
+const pws=()=>[...document.querySelectorAll('input[type=password]')].filter(vis);
+const isNew=el=>/new-password/.test(el&&el.autocomplete||'');
+const USER='input[autocomplete~=username],input[autocomplete~=email],input[type=email],input[name*=user i],input[name*=email i],input[name*=login i],input[id*=user i],input[id*=email i],input[id*=login i],input[type=text],input[type=tel]';
+const userField=root=>[...(root||document).querySelectorAll(USER)].filter(vis)[0]||null;
+const K='__browserUser',remember=v=>{try{if(v)sessionStorage.setItem(K,v)}catch(e){}},recall=()=>{try{return sessionStorage.getItem(K)||''}catch(e){return ''}};
+addEventListener('change',e=>{const el=e.target;if(el&&el.tagName==='INPUT'&&el.type!=='password'&&el===userField(el.form||document))remember(el.value.trim())},true);
+let sent='';
+const capture=()=>{const P=pws().filter(p=>p.value);if(!P.length)return;
+ const uf=userField(P[0].form||document),user=(uf&&uf.value.trim())||recall();if(uf&&uf.value.trim())remember(uf.value.trim());
+ let pw=P[0].value,c=false;
+ if(P.length>=2){const v=P.map(p=>p.value),dup=v.find((x,i)=>v.indexOf(x)!==i),nw=P.find(isNew);pw=(nw&&nw.value)||dup||v[v.length-1];c=P.length>=3||P.some(p=>/current-password/.test(p.autocomplete||''))}
+ const sig=user+'\n'+pw;if(sig===sent)return;sent=sig;say({t:'save',u:user,p:pw,c})};
+addEventListener('submit',capture,true);
+addEventListener('keydown',e=>{if(e.key==='Enter'&&e.target&&e.target.tagName==='INPUT')capture()},true);
+addEventListener('click',e=>{const b=e.target&&e.target.closest&&e.target.closest('button,input[type=submit],[role=button]');if(b)capture()},true);
+addEventListener('pagehide',capture);
+let asked='';
+const ask=()=>{const P=pws(),kind=P.length?(P.some(isNew)?'':'pw'+P.length):(document.querySelector('input[autocomplete~=username],input[type=email]')?'user':'');if(!kind||kind===asked)return;asked=kind;say({t:'need'})};
+const setv=(el,v)=>{if(!el||el.value||!v)return;Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(el,v);el.dispatchEvent(new Event('input',{bubbles:true}));el.dispatchEvent(new Event('change',{bubbles:true}))};
+Object.defineProperty(window,'__browserFill',{value:list=>{if(!Array.isArray(list)||!list.length)return;
+ const P=pws().filter(p=>!isNew(p)),uf=userField(P[0]&&P[0].form||document),typed=((uf&&uf.value)||recall()).trim().toLowerCase();
+ const pick=list.find(l=>typed&&String(l.username).toLowerCase()===typed)||list[0];
+ if(uf&&uf.type!=='password')setv(uf,pick.username);
+ if(P.length===1)setv(P[0],pick.secret)}});
+let t=0;const later=()=>{if(!t)t=setTimeout(()=>{t=0;ask()},400)};
+document.addEventListener('DOMContentLoaded',later);addEventListener('load',later);
+new MutationObserver(later).observe(document,{childList:true,subtree:true,attributes:true,attributeFilter:['type','style','class','hidden']});
+})();"#;
+
 // ---- Attaching files.
 // When a page asks for files (an "attach" or "upload" button, or a click on a drop area),
 // WebView2 is told through its developer protocol to hand the request to us instead of
@@ -676,7 +792,7 @@ fn page_script(tnr: bool) -> String {
          iframe[src*='doubleclick'],iframe[src*='googlesyndication'],[id*='taboola'],[class*='taboola'],[class*='outbrain'],\
          [id*='onetrust-banner'],#credential_picker_container,[class*='newsletter-popup'],[class*='signup-modal']{display:none!important}";
     let tnr_css = if tnr { TNR_CSS } else { "" };
-    format!("(()=>{{const css={css:?},tnr={tnr_css:?};{PAGE_JS}}})();{UPLOAD_JS}")
+    format!("(()=>{{const css={css:?},tnr={tnr_css:?};{PAGE_JS}}})();{UPLOAD_JS}{LOGIN_JS}")
 }
 
 // Times New Roman for reading text only: article paragraphs and the headings,
@@ -754,6 +870,7 @@ async fn open_tab(app: AppHandle, label: String, url: String, active: bool) -> R
     if label.starts_with("tab-") {
         hook_downloads(&app, &wv);
         hook_uploads(&app, &wv);
+        hook_logins(&app, &wv);
         hook_file_chooser(&app, &wv);
     }
     if active {
@@ -797,7 +914,11 @@ fn popup_window(app: &AppHandle, url: &url::Url, features: tauri::webview::NewWi
     if !sized {
         b = b.inner_size(520.0, 680.0).center();
     }
-    b.build().ok()
+    // Sign-in pop-ups (e.g. "Sign in with Google") also save and fill logins through Gateway.
+    b = b.initialization_script(LOGIN_JS);
+    let w = b.build().ok()?;
+    hook_logins(app, w.as_ref());
+    Some(w)
 }
 
 fn urlencode(s: &str) -> String {
@@ -1218,12 +1339,14 @@ fn main() {
             open_tab, show_tab, close_tab, go, nav, set_zoom, set_panel, load_state, save_state,
             get_settings, set_settings, restart, pick_book, file_url, read_book,
             chrome_bookmarks, pick_bookmarks_file, merger_post, merger_allow, merger_start, merger_pick_dir, launch_file, make_default, is_default,
-            cancel_download, cancel_upload, open_download, open_downloads_folder, tabs_playing_audio
+            cancel_download, cancel_upload, open_download, open_downloads_folder, tabs_playing_audio, login_undo
         ])
         .setup(|app| {
             let handle = app.handle().clone();
             let settings = load_settings(&handle);
             let args = browser_args(&settings);
+            // Gateway (the vault app) holds website logins; see hook_logins.
+            app.manage(gateway_client::Gateway::new("Browser"));
             app.manage(Mutex::new(Ui { panel_open: false, active: None, settings, args: args.clone(), launch: doc_arg(&std::env::args().collect::<Vec<_>>()) }));
             let win = WindowBuilder::new(app, "main")
                 .title("Browser")
