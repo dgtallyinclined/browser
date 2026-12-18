@@ -25,10 +25,11 @@ struct Settings {
     theme: String, // "auto", "light" or "dark"
     merger: bool,  // sync bookmarks with the Bookmarks Merger app on this computer
     merger_dir: String, // folder that holds bookmarks_merger.py ("" = look in the usual places)
+    pick_db: bool, // web pages' "attach file" opens Database (our Explorer app) to choose files
 }
 impl Default for Settings {
     fn default() -> Self {
-        Settings { tnr: true, claude: false, sleep_minutes: 5, theme: "auto".into(), merger: false, merger_dir: String::new() }
+        Settings { tnr: true, claude: false, sleep_minutes: 5, theme: "auto".into(), merger: false, merger_dir: String::new(), pick_db: true }
     }
 }
 
@@ -392,6 +393,20 @@ fn explorer_app() -> Option<PathBuf> {
     exe.is_file().then_some(exe)
 }
 
+// Where our Explorer app (Database) is installed, whether or not it opens folders for
+// Windows. Its installer always adds the "Open in Explorer app" right-click action.
+#[cfg(windows)]
+fn explorer_exe() -> Option<PathBuf> {
+    use winreg::{enums::HKEY_CURRENT_USER, RegKey};
+    let from_reg = || -> Option<PathBuf> {
+        let cmd: String = RegKey::predef(HKEY_CURRENT_USER)
+            .open_subkey(r"Software\Classes\Directory\shell\ExplorerApp\command").ok()?.get_value("").ok()?;
+        Some(PathBuf::from(cmd.trim_start().strip_prefix('"')?.split('"').next()?))
+    };
+    let usual = || std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join(r"Programs\Explorer\LeanExplorer.exe"));
+    from_reg().filter(|p| p.is_file()).or_else(|| usual().filter(|p| p.is_file()))
+}
+
 // Show a folder: in our Explorer app when it is set to open folders, else in Windows File
 // Explorer. `select` is a file inside it to highlight.
 fn show_folder(dir: &std::path::Path, select: Option<&std::path::Path>) -> Result<(), String> {
@@ -473,6 +488,107 @@ fn hook_uploads(app: &AppHandle, wv: &tauri::Webview) {
 }
 #[cfg(not(windows))]
 fn hook_uploads(_app: &AppHandle, _wv: &tauri::Webview) {}
+
+// ---- Attaching files.
+// When a page asks for files (an "attach" or "upload" button, or a click on a drop area),
+// WebView2 is told through its developer protocol to hand the request to us instead of
+// showing Windows' Open box. Database (our Explorer app) opens in pick mode; the files
+// chosen there go straight into the page's file box, as if picked in Windows' box. If
+// Database is not installed (or too old to pick), Windows' Open box is shown instead.
+// No polling: nothing runs until a page asks for files. Pages cannot reach the app.
+#[cfg(windows)]
+fn intercept_chooser(wv: &tauri::Webview, on: bool) {
+    let _ = wv.with_webview(move |pw| unsafe {
+        let Ok(core) = pw.controller().CoreWebView2() else { return };
+        let done = || webview2_com::CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_, _| Ok(())));
+        if on {
+            let _ = core.CallDevToolsProtocolMethod(windows::core::w!("Page.enable"), windows::core::w!("{}"), &done());
+        }
+        let params = if on { windows::core::w!(r#"{"enabled":true}"#) } else { windows::core::w!(r#"{"enabled":false}"#) };
+        let _ = core.CallDevToolsProtocolMethod(windows::core::w!("Page.setInterceptFileChooserDialog"), params, &done());
+    });
+}
+#[cfg(not(windows))]
+fn intercept_chooser(_wv: &tauri::Webview, _on: bool) {}
+
+#[cfg(windows)]
+fn hook_file_chooser(app: &AppHandle, wv: &tauri::Webview) {
+    let (app, tab) = (app.clone(), wv.label().to_string());
+    let on = app.state::<Mutex<Ui>>().lock().unwrap().settings.pick_db;
+    intercept_chooser(wv, on);
+    let _ = wv.with_webview(move |pw| unsafe {
+        let Ok(core) = pw.controller().CoreWebView2() else { return };
+        let Ok(rx) = core.GetDevToolsProtocolEventReceiver(windows::core::w!("Page.fileChooserOpened")) else { return };
+        let mut token = Default::default();
+        let _ = rx.add_DevToolsProtocolEventReceived(
+            &webview2_com::DevToolsProtocolEventReceivedEventHandler::create(Box::new(move |_, args| {
+                let Some(args) = args else { return Ok(()) };
+                let mut json = windows::core::PWSTR::null();
+                args.ParameterObjectAsJson(&mut json)?;
+                let v: serde_json::Value = serde_json::from_str(&webview2_com::take_pwstr(json)).unwrap_or_default();
+                let Some(node) = v["backendNodeId"].as_i64() else { return Ok(()) };
+                let multiple = v["mode"] == "selectMultiple";
+                let (app, tab) = (app.clone(), tab.clone());
+                // Waits for the person on its own thread; the window stays responsive.
+                std::thread::spawn(move || {
+                    let files = pick_files(&app, multiple);
+                    if files.is_empty() {
+                        return; // cancelled: the page is left as it was
+                    }
+                    if let Some(wv) = app.get_webview(&tab) {
+                        let params = serde_json::json!({ "backendNodeId": node, "files": files }).to_string();
+                        let _ = wv.with_webview(move |pw| {
+                            let Ok(core) = pw.controller().CoreWebView2() else { return };
+                            let done = webview2_com::CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_, _| Ok(())));
+                            let _ = core.CallDevToolsProtocolMethod(
+                                windows::core::w!("DOM.setFileInputFiles"),
+                                &windows::core::HSTRING::from(params),
+                                &done,
+                            );
+                        });
+                    }
+                });
+                Ok(())
+            })),
+            &mut token,
+        );
+    });
+}
+#[cfg(not(windows))]
+fn hook_file_chooser(_app: &AppHandle, _wv: &tauri::Webview) {}
+
+// Database in pick mode first; Windows' Open box when Database can't be used.
+#[cfg(windows)]
+fn pick_files(app: &AppHandle, multiple: bool) -> Vec<String> {
+    if let Some(exe) = explorer_exe() {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let out = std::env::temp_dir().join(format!("browser-pick-{stamp}.txt"));
+        let mut cmd = std::process::Command::new(exe);
+        // One argument starting with "--", so a Database too old to pick ignores it.
+        cmd.arg(format!("--pick={}", out.display()));
+        if multiple {
+            cmd.arg("--multiple");
+        }
+        if let Ok(mut child) = cmd.spawn() {
+            let _ = child.wait();
+            let text = fs::read_to_string(&out).unwrap_or_default();
+            let _ = fs::remove_file(&out);
+            let mut lines = text.lines();
+            match lines.next() {
+                Some("#ok") => return lines.filter(|l| !l.trim().is_empty() && std::path::Path::new(l).is_file()).map(String::from).collect(),
+                Some("#cancel") => return Vec::new(),
+                _ => {} // Database closed without answering (too old, or it failed): Windows' box
+            }
+        }
+    }
+    use tauri_plugin_dialog::DialogExt;
+    let mut d = app.dialog().file();
+    if let Some(w) = app.get_window("main") {
+        d = d.set_parent(&w);
+    }
+    let paths = if multiple { d.blocking_pick_files().unwrap_or_default() } else { d.blocking_pick_file().into_iter().collect() };
+    paths.into_iter().filter_map(|f| f.into_path().ok()).map(|p| p.to_string_lossy().into_owned()).collect()
+}
 
 // Stop an upload the page started with XMLHttpRequest (the only kind a page can stop cleanly).
 #[tauri::command]
@@ -609,7 +725,11 @@ async fn open_tab(app: AppHandle, label: String, url: String, active: bool) -> R
         .on_document_title_changed(move |_, title| {
             let _ = a1.emit_to("chrome", "tab-title", (l1.clone(), title));
         })
-        .on_page_load(move |_, p| {
+        .on_page_load(move |w, p| {
+            if p.event() == PageLoadEvent::Started && w.label().starts_with("tab-") {
+                let on = a2.state::<Mutex<Ui>>().lock().unwrap().settings.pick_db;
+                intercept_chooser(&w, on);
+            }
             let state = if p.event() == PageLoadEvent::Finished { "done" } else { "loading" };
             let _ = a2.emit_to("chrome", "tab-url", (l2.clone(), p.url().to_string(), state));
         })
@@ -634,6 +754,7 @@ async fn open_tab(app: AppHandle, label: String, url: String, active: bool) -> R
     if label.starts_with("tab-") {
         hook_downloads(&app, &wv);
         hook_uploads(&app, &wv);
+        hook_file_chooser(&app, &wv);
     }
     if active {
         app.state::<Mutex<Ui>>().lock().unwrap().active = Some(label);
@@ -797,8 +918,16 @@ fn set_settings(app: AppHandle, settings: Settings) -> Result<bool, String> {
     let mut ui = ui.lock().unwrap();
     let restart = browser_args(&settings) != ui.args || settings.tnr != ui.settings.tnr;
     let theme_changed = settings.theme != ui.settings.theme;
+    let pick_changed = settings.pick_db != ui.settings.pick_db;
     ui.settings = settings.clone();
     drop(ui);
+    if pick_changed {
+        for (label, wv) in app.webviews() {
+            if label.starts_with("tab-") {
+                intercept_chooser(&wv, settings.pick_db);
+            }
+        }
+    }
     if theme_changed {
         apply_theme(&app, &settings.theme);
     }
