@@ -4,7 +4,8 @@
 //! message. Gateway checks which program is calling; the app only says its name.
 //!
 //! Rules every app gets for free:
-//! - never waits long: 300 ms to connect, 2 s per call, never on the window's thread;
+//! - never waits long: 300 ms to connect, 2 s per call (20 s for a token, 5 min for a sign-in
+//!   that waits on you), never on the window's thread;
 //! - if Gateway is not running it is started once in the tray (path from HKCU\Software\Gateway);
 //! - every failure carries a plain sentence (`GwError::banner`) to show the person;
 //! - events (locked, unlocked, approved, changed, closing) are pushed by Gateway, never polled.
@@ -25,7 +26,7 @@ const CALL_WAIT: Duration = Duration::from_secs(2);
 
 /// Why a call did not return a value. `banner()` is the sentence to show.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Code { NotInstalled, NotRunning, Locked, NeedsApproval, Denied, NotFound, Other }
+pub enum Code { NotInstalled, NotRunning, Locked, NeedsApproval, Denied, NotFound, Expired, Other }
 #[derive(Clone, Debug)]
 pub struct GwError { pub code: Code, pub message: String }
 impl GwError {
@@ -51,6 +52,9 @@ pub struct PutItem {
     pub secret: String,
     #[serde(default)] pub website: String,
     #[serde(default)] pub notes: String,
+    /// Add it if new, but never change a saved one (a plain sign-in form: a typo must not
+    /// overwrite the right password). Gateway 0.9 and later.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub only_new: bool,
 }
 
 /// What Gateway did with one handed-over item: "added", "same", "kept" (Gateway already had a
@@ -60,7 +64,21 @@ pub struct Moved { pub key: String, pub result: String }
 
 /// Pushed by Gateway.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Event { Locked, Unlocked, Approved, Changed(String), Closing, Disconnected }
+pub enum Event { Locked, Unlocked, Approved, Changed(String), Closing, Disconnected,
+    /// A mailbox or calendar was signed in inside Gateway: (provider, email, scope).
+    AccountAdded(String, String, String) }
+
+/// A signed-in account Gateway holds, with the permissions (scope) it was signed in for.
+#[derive(Clone, Debug, Deserialize)]
+pub struct Account { pub email: String, #[serde(default)] pub scope: String }
+
+/// An app's own old sign-in, moved once into Gateway. Gateway tests it with one refresh first.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct OldSignIn { pub provider: String, pub email: String, pub scope: String, pub refresh: String }
+
+/// What Gateway did with one old sign-in: "added", "same", "failed" or "refused".
+#[derive(Clone, Debug, Deserialize)]
+pub struct MovedSignIn { pub provider: String, pub email: String, pub scope: String, pub result: String, #[serde(default)] pub message: String }
 
 type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>;
 
@@ -119,7 +137,33 @@ impl Gateway {
         serde_json::from_value(v["moved"].clone()).map_err(|e| GwError::new(Code::Other, format!("Gateway answered something unexpected: {e}")))
     }
 
-    async fn call(&self, mut req: Value) -> Result<Value, GwError> {
+    /// A 1-hour access key for `email`'s mailbox or calendar. Gateway holds the long-lived sign-in
+    /// and refreshes it; the app never sees it. `provider` is "google" or "microsoft".
+    /// Returns (access token, expiry as Unix seconds).
+    pub async fn token(&self, provider: &str, email: &str, scope: &str) -> Result<(String, u64), GwError> {
+        let v = self.call_wait(json!({"call": "token", "provider": provider, "email": email, "scope": scope}), Duration::from_secs(20)).await?;
+        Ok((v["access"].as_str().unwrap_or("").to_string(), v["expires"].as_u64().unwrap_or(0)))
+    }
+    /// Accounts signed in inside Gateway for this provider.
+    pub async fn accounts(&self, provider: &str) -> Result<Vec<Account>, GwError> {
+        let v = self.call(json!({"call": "accounts", "provider": provider})).await?;
+        serde_json::from_value(v["accounts"].clone()).map_err(|e| GwError::new(Code::Other, format!("Gateway answered something unexpected: {e}")))
+    }
+    /// Ask Gateway to sign a new account in (opens the browser; waits up to 5 minutes for you).
+    /// Returns (email, name). The sign-in stays in Gateway.
+    pub async fn sign_in(&self, provider: &str, scope: &str) -> Result<(String, String), GwError> {
+        let v = self.call_wait(json!({"call": "sign_in", "provider": provider, "scope": scope}), Duration::from_secs(310)).await?;
+        Ok((v["email"].as_str().unwrap_or("").to_string(), v["name"].as_str().unwrap_or("").to_string()))
+    }
+    /// One-time move of the app's own old sign-ins into Gateway (each is tested first).
+    pub async fn handover_tokens(&self, items: &[OldSignIn]) -> Result<Vec<MovedSignIn>, GwError> {
+        let v = self.call_wait(json!({"call": "handover_tokens", "items": items}), Duration::from_secs(60)).await?;
+        serde_json::from_value(v["moved"].clone()).map_err(|e| GwError::new(Code::Other, format!("Gateway answered something unexpected: {e}")))
+    }
+
+    async fn call(&self, req: Value) -> Result<Value, GwError> { self.call_wait(req, CALL_WAIT).await }
+
+    async fn call_wait(&self, mut req: Value, wait: Duration) -> Result<Value, GwError> {
         let tx = self.ensure().await?;
         let id = self.inner.next.fetch_add(1, SeqCst);
         req["id"] = json!(id);
@@ -130,7 +174,7 @@ impl Gateway {
             *self.inner.conn.lock().await = None;
             return Err(GwError::new(Code::NotRunning, "Gateway closed. Open Gateway to continue."));
         }
-        let v = match tokio::time::timeout(CALL_WAIT, orx).await {
+        let v = match tokio::time::timeout(wait, orx).await {
             Ok(Ok(v)) => v,
             Ok(Err(_)) => return Err(GwError::new(Code::NotRunning, "Gateway closed. Open Gateway to continue.")),
             Err(_) => { self.inner.pending.lock().await.remove(&id); return Err(GwError::new(Code::Other, "Gateway did not answer in time. Try again in a moment.")); }
@@ -165,7 +209,7 @@ fn reply(v: Value) -> Result<Value, GwError> {
     let msg = v["message"].as_str().unwrap_or("Gateway refused.").to_string();
     let code = match v["code"].as_str().unwrap_or("") {
         "locked" => Code::Locked, "needs-approval" => Code::NeedsApproval, "denied" => Code::Denied,
-        "not-found" => Code::NotFound, _ => Code::Other };
+        "not-found" => Code::NotFound, "expired" => Code::Expired, _ => Code::Other };
     Err(GwError::new(code, msg))
 }
 
@@ -174,7 +218,9 @@ fn dispatch(inner: &Inner, pending: &Pending, line: &str) -> Option<(u64, Value)
     if let Some(ev) = v["event"].as_str() {
         let e = match ev {
             "locked" => Event::Locked, "unlocked" => Event::Unlocked, "approved" => Event::Approved,
-            "closing" => Event::Closing, "changed" => Event::Changed(v["key"].as_str().unwrap_or("").into()), _ => return None };
+            "closing" => Event::Closing, "changed" => Event::Changed(v["key"].as_str().unwrap_or("").into()),
+            "account-added" => Event::AccountAdded(v["provider"].as_str().unwrap_or("").into(), v["email"].as_str().unwrap_or("").into(), v["scope"].as_str().unwrap_or("").into()),
+            _ => return None };
         let _ = inner.events.send(e);
         let _ = pending; return None;
     }
@@ -318,6 +364,7 @@ mod tests {
         assert_eq!(e.code, Code::Locked);
         assert!(reply(json!({"ok": true})).is_ok());
         assert!(pipe_name().starts_with(r"\\.\pipe\gateway-"));
+        assert_eq!(reply(json!({"ok": false, "code": "expired", "message": "x"})).unwrap_err().code, Code::Expired);
     }
     #[tokio::test]
     async fn absent_off_windows() {

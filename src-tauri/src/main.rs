@@ -550,9 +550,11 @@ fn login_message(app: &AppHandle, wv: &tauri::Webview, src: &str, m: &serde_json
             let pw = m["p"].as_str().unwrap_or("").to_string();
             if pw.is_empty() || pw.len() > 512 { return; }
             let tab = wv.label().to_string();
+            // A plain sign-in form may add a new login but never overwrite a saved password.
+            let only_new = m["n"].as_bool().unwrap_or(false);
             tauri::async_runtime::spawn(async move {
                 let site = host.trim_start_matches("www.").to_string();
-                let it = gateway_client::PutItem { key: String::new(), name: site.clone(), group: "logins".into(), username: user, secret: pw, website: origin, notes: String::new() };
+                let it = gateway_client::PutItem { key: String::new(), name: site.clone(), group: "logins".into(), username: user, secret: pw, website: origin, notes: String::new(), only_new };
                 let out = match gw.put_undoable(&it).await {
                     Ok((result, item)) => serde_json::json!({"tab": tab, "site": site, "result": result, "item": item}),
                     Err(e) if e.code == gateway_client::Code::NotInstalled => return,
@@ -587,7 +589,7 @@ const capture=()=>{const P=pws().filter(p=>p.value);if(!P.length)return;
  const uf=userField(P[0].form||document),user=(uf&&uf.value.trim())||recall();if(uf&&uf.value.trim())remember(uf.value.trim());
  let pw=P[0].value,c=false;
  if(P.length>=2){const v=P.map(p=>p.value),dup=v.find((x,i)=>v.indexOf(x)!==i),nw=P.find(isNew);pw=(nw&&nw.value)||dup||v[v.length-1];c=P.length>=3||P.some(p=>/current-password/.test(p.autocomplete||''))}
- const sig=user+'\n'+pw;if(sig===sent)return;sent=sig;say({t:'save',u:user,p:pw,c})};
+ const n=P.length===1&&!isNew(P[0]);const sig=user+'\n'+pw;if(sig===sent)return;sent=sig;say({t:'save',u:user,p:pw,c,n})};
 addEventListener('submit',capture,true);
 addEventListener('keydown',e=>{if(e.key==='Enter'&&e.target&&e.target.tagName==='INPUT')capture()},true);
 addEventListener('click',e=>{const b=e.target&&e.target.closest&&e.target.closest('button,input[type=submit],[role=button]');if(b)capture()},true);
