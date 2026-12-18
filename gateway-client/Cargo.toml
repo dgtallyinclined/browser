@@ -1,0 +1,19 @@
+[package]
+name = "gateway-client"
+version = "0.8.0"
+edition = "2021"
+description = "Lets Kushilov's apps ask Gateway for keys and sign-ins over a private local pipe"
+
+[lib]
+name = "gateway_client"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["net", "io-util", "time", "sync", "macros", "rt"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Pipes", "Win32_System_Threading", "Win32_System_Registry"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }

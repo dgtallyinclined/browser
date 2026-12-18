@@ -150,6 +150,7 @@ button{background:none;border:0;cursor:pointer}
 .stdl .arrow{font-style:normal;color:var(--spruce);font-weight:700}
 .stdl .bad{color:var(--terra)}
 #stUp{flex:0 1 640px}
+#stLogin .tx{overflow:hidden;text-overflow:ellipsis}
 #stLeft{overflow:hidden;text-overflow:ellipsis;flex:0 1 auto}
 #stUp .tx{overflow:hidden;text-overflow:ellipsis;flex:0 1 auto}
 #stUp .link,#stUp .arrow{flex:none}
@@ -207,6 +208,7 @@ button{background:none;border:0;cursor:pointer}
   <button class="sw" id="swTnr">Show articles in Times New Roman<i></i></button>
   <button class="sw" id="swPick">Choose files to attach in Database<i></i></button>
   <p class="note">Attach and upload buttons open Database (your Explorer app) instead of Windows' Open box.</p>
+  <p class="note">Website passwords: with Gateway installed, the logins you type are saved straight into Gateway and filled in for you on the same website. Change this in Gateway, Settings.</p>
   <h3>Bookmarks</h3>
   <button class="link" id="impChrome">Import bookmarks from Chrome</button>
   <button class="link" id="impFile">Import from a bookmarks file</button>
@@ -226,7 +228,7 @@ button{background:none;border:0;cursor:pointer}
 
 <div class="menu" id="menu" hidden></div>
 
-<div class="status"><span id="stLeft"></span><span class="stdl" id="stDl" hidden></span><span class="stdl" id="stUp" hidden></span><span id="stRight"></span></div>
+<div class="status"><span id="stLeft"></span><span class="stdl" id="stDl" hidden></span><span class="stdl" id="stUp" hidden></span><span class="stdl" id="stLogin" hidden></span><span id="stRight"></span></div>
 
 <script src="vendor/jszip.min.js"></script>
 <script src="vendor/epub.min.js"></script>
@@ -966,6 +968,17 @@ listen('new-tab',({payload:[from,url]})=>{const f=tab(from);newTab(url,{group:f?
   const f=await invoke('launch_file');if(f)openArg(f);
 })();
 }
+
+// ---- Website logins saved to Gateway (see LOGIN_JS in main.rs). No question is asked;
+// this note says what happened for 12 seconds and offers Undo.
+{let lt=0;
+listen('login-saved',({payload:m})=>{const el=$('stLogin');if(!m||m.result==='same'||m.result==='off'||m.result==='kept')return;
+  el.textContent='';  const b=document.createElement('b');b.textContent=m.site;el.append(b);
+  const tx=document.createElement('span');tx.className='tx'+(m.result==='error'?' bad':'');
+  tx.textContent=m.result==='added'?'login saved to Gateway':m.result==='updated'?'new password saved to Gateway':'not saved: '+(m.message||'Gateway refused');el.append(tx);
+  if(m.item&&(m.result==='added'||m.result==='updated')){const u=document.createElement('button');u.className='link';u.textContent='Undo';
+    u.onclick=async()=>{try{await invoke('login_undo',{item:m.item});tx.textContent='undone';u.remove()}catch(e){tx.textContent=String(e)}};el.append(u)}
+  el.hidden=false;clearTimeout(lt);lt=setTimeout(()=>{el.hidden=true},12000)})}
 </script>
 </body>
 </html>
