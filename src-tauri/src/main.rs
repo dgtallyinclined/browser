@@ -260,11 +260,7 @@ mod glass {
         RegKey::predef(HKEY_CURRENT_USER).open_subkey(key).ok()?.get_value::<u32, _>(name).ok()
     }
 
-    fn windows11() -> bool {
-        RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion").ok()
-            .and_then(|k| k.get_value::<String, _>("CurrentBuildNumber").ok())
-            .and_then(|b| b.trim().parse::<u32>().ok()).map_or(false, |b| b >= 22000)
-    }
+    fn windows11() -> bool { build() >= 22000 }
 
     fn saver() -> bool {
         let mut s = PowerStatus { ac: 0, flag: 0, percent: 0, saver: 0, life: 0, full: 0 };
@@ -281,17 +277,42 @@ mod glass {
             && dword(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "EnableTransparency").map_or(true, |v| v != 0)
     }
 
-    /// Turns the blur behind the window on or off. The tint is the family's glass colour, 30, 28, 24 at half strength.
-    /// This is the method Manager 2.5.0 proved on Windows 11. False when Windows says no.
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmSetWindowAttribute(hwnd: *mut c_void, attr: u32, value: *const c_void, size: u32) -> i32;
+    }
+
+    fn build() -> u32 {
+        RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion").ok()
+            .and_then(|k| k.get_value::<String, _>("CurrentBuildNumber").ok())
+            .and_then(|b| b.trim().parse::<u32>().ok()).unwrap_or(0)
+    }
+
+    /// The older way (what Manager and Hub use on their plain windows). On a normal window with a title bar it
+    /// left a strip at the left edge unblurred when maximised, so it is only the fallback here.
+    unsafe fn accent(hwnd: *mut c_void, on: bool) -> bool {
+        let user: Vec<u16> = "user32.dll\0".encode_utf16().collect();
+        let f = GetProcAddress(GetModuleHandleW(user.as_ptr()), b"SetWindowCompositionAttribute\0".as_ptr());
+        if f.is_null() { return false; }
+        let f: unsafe extern "system" fn(*mut c_void, *mut Wca) -> i32 = std::mem::transmute(f);
+        let mut a = Accent { state: if on { 4 } else { 0 }, flags: 0, color: if on { 0x80u32 << 24 | 24 << 16 | 28 << 8 | 30 } else { 0 }, anim: 0 };
+        let mut d = Wca { attr: 19, data: &mut a as *mut Accent as *mut c_void, size: std::mem::size_of::<Accent>() };
+        f(hwnd, &mut d) != 0
+    }
+
+    /// Turns the blur behind the window on or off. False when Windows says no.
+    /// Windows 11 22H2 and later: the system's own acrylic backdrop for app windows, in its dark form.
+    /// Earlier Windows 11: the accent method with the family tint (30, 28, 24 at half strength).
     pub fn apply(hwnd: *mut c_void, on: bool) -> bool {
+        let backdrop = match std::env::var("BROWSER_GLASS_MODE").as_deref() { Ok("accent") => false, Ok("backdrop") => true, _ => build() >= 22523 };
         unsafe {
-            let user: Vec<u16> = "user32.dll\0".encode_utf16().collect();
-            let f = GetProcAddress(GetModuleHandleW(user.as_ptr()), b"SetWindowCompositionAttribute\0".as_ptr());
-            if f.is_null() { REFUSED.store(true, Ordering::Relaxed); return false; }
-            let f: unsafe extern "system" fn(*mut c_void, *mut Wca) -> i32 = std::mem::transmute(f);
-            let mut a = Accent { state: if on { 4 } else { 0 }, flags: 0, color: if on { 0x80u32 << 24 | 24 << 16 | 28 << 8 | 30 } else { 0 }, anim: 0 };
-            let mut d = Wca { attr: 19, data: &mut a as *mut Accent as *mut c_void, size: std::mem::size_of::<Accent>() };
-            let ok = f(hwnd, &mut d) != 0;
+            let ok = if backdrop {
+                let (dark, kind): (u32, u32) = (1, if on { 3 } else { 1 });   // 3 = acrylic, 1 = none
+                if on { DwmSetWindowAttribute(hwnd, 20, &dark as *const u32 as *const c_void, 4); }
+                DwmSetWindowAttribute(hwnd, 38, &kind as *const u32 as *const c_void, 4) == 0
+            } else {
+                accent(hwnd, on)
+            };
             if on && !ok { REFUSED.store(true, Ordering::Relaxed); }
             ok
         }
@@ -309,7 +330,8 @@ fn refresh_glass(app: &AppHandle, force_tell: bool) {
     if want != was || force_tell {
         if want && !glass::apply(hwnd.0 as *mut std::ffi::c_void, true) { want = false; }
         if !want { glass::apply(hwnd.0 as *mut std::ffi::c_void, false); }
-        ui.lock().unwrap().glass = want;
+        let theme = { let mut u = ui.lock().unwrap(); u.glass = want; u.settings.theme.clone() };
+        if !want { apply_theme(app, &theme); }   // the title bar goes back to the chosen light or dark
         let _ = app.emit_to("chrome", "glass", want);
     }
 }

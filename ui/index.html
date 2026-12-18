@@ -172,7 +172,9 @@ button{background:none;border:0;cursor:pointer}
    tells us through the "glass" event; with glass off none of this applies and the app looks as it always did. */
 html.glass{color-scheme:dark;--bg:#262b29;--bar:transparent;--ink:#f6f2ea;--mut:#d2ccc0;--line:rgba(255,255,255,.22);--soft:rgba(255,255,255,.14);
 --spruce:#6fb0a9;--terra:#d88a73;--dusk:#8fa9c4;--heather:#ad9fb8;--ochre:#d6ad62;--olive:#a8aa6c;--walnut:#b08c70}
-html.glass,html.glass body{background:transparent}
+html.glass{background:transparent}
+/* a light wash of the family's glass colour over Windows' own blur */
+html.glass body{background:rgba(30,28,24,.32)}
 html.glass .addr,html.glass .tab.act{background:rgba(255,255,255,.14)}
 html.glass .pill.on{background:color-mix(in srgb,var(--c) 30%,transparent)}
 html.glass .start{background:var(--bg)}
