@@ -205,6 +205,8 @@ button{background:none;border:0;cursor:pointer}
   <div class="row"><span>Search with</span><select id="searchSel"></select></div>
   <div class="row"><span>Appearance</span><select id="themeSel"><option value="auto">Match Windows</option><option value="light">Light</option><option value="dark">Dark</option></select></div>
   <button class="sw" id="swTnr">Show articles in Times New Roman<i></i></button>
+  <button class="sw" id="swPick">Choose files to attach in Database<i></i></button>
+  <p class="note">Attach and upload buttons open Database (your Explorer app) instead of Windows' Open box.</p>
   <h3>Bookmarks</h3>
   <button class="link" id="impChrome">Import bookmarks from Chrome</button>
   <button class="link" id="impFile">Import from a bookmarks file</button>
@@ -240,7 +242,7 @@ const ZS=[50,67,75,80,90,100,110,125,150,175,200];
 let S={groups:[{id:1,name:'Work',col:'spruce'},{id:2,name:'Personal',col:'dusk'}],tabs:[],active:null,zoom:{},books:[],next:1,curGroup:1,bmGroup:{}};
 let VERSION='2.1.1';const RELEASES='https://api.github.com/repos/dgtallyinclined/browser/releases/latest';
 let newer=null;
-let settings={tnr:true,claude:false,sleep_minutes:5,theme:'auto',merger:false,merger_dir:''},saved=null,bmQuery='',mergerState=null;
+let settings={tnr:true,claude:false,sleep_minutes:5,theme:'auto',merger:false,merger_dir:'',pick_db:true},saved=null,bmQuery='',mergerState=null;
 const opened=new Set();
 let panelOpen=false,renaming=null,lastPill={};
 
@@ -414,6 +416,7 @@ function renderPanel(){
   $('searchSel').innerHTML=Object.entries(ENGINES).map(([k,e])=>`<option value="${k}" ${(S.search||'google')===k?'selected':''}>${e.name}</option>`).join('');
   invoke('is_default').then(d=>{$('defaultBtn').hidden=!!d;$('defaultNote').hidden=!d;if(d)$('defaultNote').textContent='Browser is your default browser.'}).catch(()=>{});
   $('swTnr').classList.toggle('on',settings.tnr);
+  $('swPick').classList.toggle('on',settings.pick_db!==false);
   $('swClaude').classList.toggle('on',settings.claude);
   $('sleepSel').value=String(settings.sleep_minutes);
   $('themeSel').value=settings.theme||'auto';
@@ -676,6 +679,7 @@ $('openBook').onclick=async()=>{
   setPanel(false);openBook(b);
 };
 $('swTnr').onclick=()=>{settings.tnr=!settings.tnr;saveSettings()};
+$('swPick').onclick=()=>{settings.pick_db=settings.pick_db===false;saveSettings()};
 $('swClaude').onclick=()=>{settings.claude=!settings.claude;saveSettings()};
 $('sleepSel').onchange=e=>{settings.sleep_minutes=+e.target.value;saveSettings()};
 $('restartBtn').onclick=async()=>{await invoke('save_state',{json:JSON.stringify(S)});invoke('restart')};
