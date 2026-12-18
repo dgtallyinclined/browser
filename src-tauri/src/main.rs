@@ -1464,6 +1464,11 @@ fn main() {
             let theme = app.state::<Mutex<Ui>>().lock().unwrap().settings.theme.clone();
             apply_theme(&handle, &theme);
             refresh_glass(&handle, true);
+            // Testing only: BROWSER_TEST_EXIT=<seconds> closes the app by itself, so a test never has to end a process.
+            if let Some(secs) = std::env::var("BROWSER_TEST_EXIT").ok().and_then(|v| v.parse::<u64>().ok()) {
+                let h3 = handle.clone();
+                std::thread::spawn(move || { std::thread::sleep(std::time::Duration::from_secs(secs.clamp(1, 600))); h3.exit(0); });
+            }
             let h2 = handle.clone();
             win.on_window_event(move |e| {
                 if let WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } = e {
