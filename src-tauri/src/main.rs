@@ -37,6 +37,8 @@ struct Ui {
     panel_open: bool,
     active: Option<String>,
     settings: Settings,
+    // The bars are drawn as glass right now (see refresh_glass).
+    glass: bool,
     args: String,
     // A PDF or EPUB that Windows asked us to open when the app started.
     launch: Option<String>,
@@ -226,6 +228,176 @@ fn tune_webview(wv: &tauri::Webview, active: bool, block_ads: bool) {
         );
     });
 }
+// ---- Glass look.
+// The bars are see-through and Windows blurs what is behind the window (acrylic); web pages stay solid.
+// One shared on/off setting for the whole family of apps: HKCU\Software\Kushilov\Shared, value "Glass"
+// (1 or 0, missing = on). Manager is the only app that writes it. Browser reads it when it starts and each
+// time its window comes to the front; there is no timer. Glass is also off while Battery saver is on,
+// while Windows' own "Transparency effects" are off, and before Windows 11.
+#[cfg(windows)]
+mod glass {
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use winreg::{enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE}, RegKey};
+
+    #[repr(C)]
+    struct PowerStatus { ac: u8, flag: u8, percent: u8, saver: u8, life: u32, full: u32 }
+    #[repr(C)]
+    struct Accent { state: i32, flags: i32, color: u32, anim: i32 }
+    #[repr(C)]
+    struct Wca { attr: i32, data: *mut c_void, size: usize }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetSystemPowerStatus(s: *mut PowerStatus) -> i32;
+        fn GetModuleHandleW(name: *const u16) -> *mut c_void;
+        fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetWindowLongPtrW(h: *mut c_void, i: i32) -> isize;
+        fn SetWindowLongPtrW(h: *mut c_void, i: i32, v: isize) -> isize;
+        fn SetWindowPos(h: *mut c_void, after: *mut c_void, x: i32, y: i32, cx: i32, cy: i32, f: u32) -> i32;
+    }
+
+    /// Windows refused the blur once: stay solid until the next start.
+    static REFUSED: AtomicBool = AtomicBool::new(false);
+
+    fn dword(key: &str, name: &str) -> Option<u32> {
+        RegKey::predef(HKEY_CURRENT_USER).open_subkey(key).ok()?.get_value::<u32, _>(name).ok()
+    }
+
+    fn windows11() -> bool { build() >= 22000 }
+
+    fn saver() -> bool {
+        let mut s = PowerStatus { ac: 0, flag: 0, percent: 0, saver: 0, life: 0, full: 0 };
+        unsafe { GetSystemPowerStatus(&mut s) != 0 && s.saver == 1 }
+    }
+
+    /// Should the window be glass right now?
+    pub fn wanted() -> bool {
+        if REFUSED.load(Ordering::Relaxed) { return false; }
+        // Testing only: BROWSER_GLASS=on or off overrides the shared setting, without writing anything.
+        match std::env::var("BROWSER_GLASS").as_deref() { Ok("on") => return true, Ok("off") => return false, _ => {} }
+        dword(r"Software\Kushilov\Shared", "Glass").map_or(true, |v| v != 0)
+            && windows11() && !saver()
+            && dword(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "EnableTransparency").map_or(true, |v| v != 0)
+    }
+
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmSetWindowAttribute(hwnd: *mut c_void, attr: u32, value: *const c_void, size: u32) -> i32;
+        fn DwmExtendFrameIntoClientArea(hwnd: *mut c_void, margins: *const [i32; 4]) -> i32;
+    }
+
+    fn build() -> u32 {
+        RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion").ok()
+            .and_then(|k| k.get_value::<String, _>("CurrentBuildNumber").ok())
+            .and_then(|b| b.trim().parse::<u32>().ok()).unwrap_or(0)
+    }
+
+    /// The older way (what Manager and Hub use on their plain windows). On a normal window with a title bar it
+    /// left a strip at the left edge unblurred when maximised, so it is only the fallback here.
+    unsafe fn accent(hwnd: *mut c_void, on: bool) -> bool {
+        let user: Vec<u16> = "user32.dll\0".encode_utf16().collect();
+        let f = GetProcAddress(GetModuleHandleW(user.as_ptr()), b"SetWindowCompositionAttribute\0".as_ptr());
+        if f.is_null() { return false; }
+        let f: unsafe extern "system" fn(*mut c_void, *mut Wca) -> i32 = std::mem::transmute(f);
+        let mut a = Accent { state: if on { 4 } else { 0 }, flags: 0, color: if on { 0x80u32 << 24 | 24 << 16 | 28 << 8 | 30 } else { 0 }, anim: 0 };
+        let mut d = Wca { attr: 19, data: &mut a as *mut Accent as *mut c_void, size: std::mem::size_of::<Accent>() };
+        f(hwnd, &mut d) != 0
+    }
+
+    /// Turns the blur behind the window on or off. False when Windows says no.
+    /// Windows 11 22H2 and later: the system's own acrylic backdrop for app windows, in its dark form.
+    /// Earlier Windows 11: the accent method with the family tint (30, 28, 24 at half strength).
+    pub fn apply(hwnd: *mut c_void, on: bool) -> bool {
+        // Testing only: BROWSER_GLASS_MODE = accent | backdrop | backdrop-noextend picks the method on the laptop.
+        let mode = std::env::var("BROWSER_GLASS_MODE").unwrap_or_default();
+        let backdrop = match mode.as_str() { "accent" => false, "backdrop" | "backdrop-noextend" => true, _ => build() >= 22523 };
+        unsafe {
+            let ok = if backdrop {
+                let (dark, kind): (u32, u32) = (1, if on { 3 } else { 1 });   // 3 = acrylic, 1 = none
+                if on { DwmSetWindowAttribute(hwnd, 20, &dark as *const u32 as *const c_void, 4); }
+                // 2.5.0 on Windows: stretching the glass under the whole window also brought back Windows' own
+                // caption: a band in the accent colour and faint second min/max/close buttons. So while glass is on
+                // the caption gets no colour (35 = none) and the window drops its system-menu style, which is what
+                // makes Windows draw those buttons. Alt+F4 and Windows+arrows still work.
+                let caption: u32 = if on { 0xFFFF_FFFE } else { 0xFFFF_FFFF };
+                DwmSetWindowAttribute(hwnd, 35, &caption as *const u32 as *const c_void, 4);
+                let style = GetWindowLongPtrW(hwnd, -16);
+                let want = if on { style & !0x0008_0000 } else { style | 0x0008_0000 };   // WS_SYSMENU
+                if want != style { SetWindowLongPtrW(hwnd, -16, want); SetWindowPos(hwnd, std::ptr::null_mut(), 0, 0, 0, 0, 0x0027); }
+                let extend = on && mode != "backdrop-noextend";
+                let m: [i32; 4] = if extend { [-1, -1, -1, -1] } else { [0, 0, 0, 0] };
+                DwmExtendFrameIntoClientArea(hwnd, &m);
+                DwmSetWindowAttribute(hwnd, 38, &kind as *const u32 as *const c_void, 4) == 0
+            } else {
+                accent(hwnd, on)
+            };
+            if on && !ok { REFUSED.store(true, Ordering::Relaxed); }
+            ok
+        }
+    }
+}
+
+/// Reads the shared setting, switches the blur to match, and tells the bars which look to draw.
+#[cfg(windows)]
+fn refresh_glass(app: &AppHandle, force_tell: bool) {
+    let Some(win) = app.get_window("main") else { return };
+    let Ok(hwnd) = win.hwnd() else { return };
+    let mut want = glass::wanted();
+    let ui = app.state::<Mutex<Ui>>();
+    let was = ui.lock().unwrap().glass;
+    if want != was || force_tell {
+        if want && !glass::apply(hwnd.0 as *mut std::ffi::c_void, true) { want = false; }
+        if !want { glass::apply(hwnd.0 as *mut std::ffi::c_void, false); }
+        let theme = { let mut u = ui.lock().unwrap(); u.glass = want; u.settings.theme.clone() };
+        if !want { apply_theme(app, &theme); }   // the title bar goes back to the chosen light or dark
+        let _ = app.emit_to("chrome", "glass", want);
+    }
+}
+#[cfg(not(windows))]
+fn refresh_glass(_app: &AppHandle, _force_tell: bool) {}
+
+#[tauri::command]
+fn glass_state(app: AppHandle) -> bool {
+    app.state::<Mutex<Ui>>().lock().unwrap().glass
+}
+
+// The window has no Windows title strip (his "Mac way", 18/12): the bar carries its own
+// minimise, maximise and close buttons, and dragging the bar moves the window.
+#[tauri::command]
+fn win_ctl(app: AppHandle, what: String) {
+    let Some(w) = app.get_window("main") else { return };
+    match what.as_str() {
+        "min" => { let _ = w.minimize(); }
+        "max" => { if w.is_maximized().unwrap_or(false) { let _ = w.unmaximize(); } else { let _ = w.maximize(); } }
+        "close" => { let _ = w.close(); }
+        "drag" => { let _ = w.start_dragging(); }
+        _ => {}
+    }
+}
+
+/// Is our window the one in front? (Focus moving into a web page inside the window still counts as in front.)
+#[cfg(windows)]
+fn win_active(app: &AppHandle) -> bool {
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetForegroundWindow() -> *mut std::ffi::c_void;
+        fn GetAncestor(h: *mut std::ffi::c_void, flags: u32) -> *mut std::ffi::c_void;
+    }
+    let Some(hwnd) = app.get_window("main").and_then(|w| w.hwnd().ok()) else { return true };
+    unsafe { let fg = GetForegroundWindow(); !fg.is_null() && GetAncestor(fg, 2) == hwnd.0 as *mut std::ffi::c_void }
+}
+#[cfg(not(windows))]
+fn win_active(app: &AppHandle) -> bool { app.get_window("main").and_then(|w| w.is_focused().ok()).unwrap_or(true) }
+
+#[tauri::command]
+fn win_active_now(app: AppHandle) -> bool { win_active(&app) }
+
+#[tauri::command]
+fn win_maxed(app: AppHandle) -> bool { app.get_window("main").and_then(|w| w.is_maximized().ok()).unwrap_or(false) }
+
 // Light or dark for everything: the browser's own screens, the book reader
 // and every website that offers a dark version.
 #[cfg(windows)]
@@ -1339,7 +1511,7 @@ fn main() {
             open_tab, show_tab, close_tab, go, nav, set_zoom, set_panel, load_state, save_state,
             get_settings, set_settings, restart, pick_book, file_url, read_book,
             chrome_bookmarks, pick_bookmarks_file, merger_post, merger_allow, merger_start, merger_pick_dir, launch_file, make_default, is_default,
-            cancel_download, cancel_upload, open_download, open_downloads_folder, tabs_playing_audio, login_undo
+            cancel_download, cancel_upload, open_download, open_downloads_folder, tabs_playing_audio, login_undo, glass_state, win_ctl, win_maxed, win_active_now
         ])
         .setup(|app| {
             let handle = app.handle().clone();
@@ -1347,27 +1519,46 @@ fn main() {
             let args = browser_args(&settings);
             // Gateway (the vault app) holds website logins; see hook_logins.
             app.manage(gateway_client::Gateway::new("Browser"));
-            app.manage(Mutex::new(Ui { panel_open: false, active: None, settings, args: args.clone(), launch: doc_arg(&std::env::args().collect::<Vec<_>>()) }));
+            app.manage(Mutex::new(Ui { panel_open: false, active: None, settings, glass: false, args: args.clone(), launch: doc_arg(&std::env::args().collect::<Vec<_>>()) }));
             let win = WindowBuilder::new(app, "main")
                 .title("Browser")
                 .inner_size(1280.0, 820.0)
                 .min_inner_size(520.0, 400.0)
                 .maximized(true)
+                .decorations(false)
+                .shadow(true)
+                // See-through, so Windows can blur what is behind the bars when the glass look is on.
+                // With glass off the bars paint themselves solid and nothing shows through.
+                .transparent(true)
                 .build()?;
             let size = win.inner_size()?.to_logical::<f64>(win.scale_factor()?);
             win.add_child(
                 WebviewBuilder::new("chrome", WebviewUrl::App("index.html".into()))
                     .additional_browser_args(&args)
+                    .transparent(true)
                     .disable_drag_drop_handler(),
                 LogicalPosition::new(0.0, 0.0),
                 size,
             )?;
             let theme = app.state::<Mutex<Ui>>().lock().unwrap().settings.theme.clone();
             apply_theme(&handle, &theme);
+            refresh_glass(&handle, true);
+            // Testing only: BROWSER_TEST_EXIT=<seconds> closes the app by itself, so a test never has to end a process.
+            if let Some(secs) = std::env::var("BROWSER_TEST_EXIT").ok().and_then(|v| v.parse::<u64>().ok()) {
+                let h3 = handle.clone();
+                std::thread::spawn(move || { std::thread::sleep(std::time::Duration::from_secs(secs.clamp(1, 600))); h3.exit(0); });
+            }
             let h2 = handle.clone();
             win.on_window_event(move |e| {
                 if let WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } = e {
                     layout(&h2);
+                    let _ = h2.emit_to("chrome", "maxed", h2.get_window("main").and_then(|w| w.is_maximized().ok()).unwrap_or(false));
+                }
+                if let WindowEvent::Focused(f) = e {
+                    if *f { refresh_glass(&h2, false); }
+                    // the window buttons go soft grey while another program is in front (style guide 10)
+                    let h4 = h2.clone();
+                    std::thread::spawn(move || { std::thread::sleep(std::time::Duration::from_millis(60)); let _ = h4.emit_to("chrome", "active", win_active(&h4)); });
                 }
             });
             Ok(())

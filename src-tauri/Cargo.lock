@@ -303,7 +303,7 @@ dependencies = [
 
 [[package]]
 name = "browser"
-version = "2.3.0"
+version = "2.6.0"
 dependencies = [
  "gateway-client",
  "serde",

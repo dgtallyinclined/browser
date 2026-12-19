@@ -14,9 +14,20 @@ html,body{height:100%;margin:0}
 body{background:var(--bg);color:var(--ink);font:15px/1.45 "Times New Roman",Times,serif;overflow:hidden;user-select:none}
 button,input,select{font:inherit;color:inherit}
 button{background:none;border:0;cursor:pointer}
-.bar{height:46px;display:flex;align-items:center;gap:4px;padding:0 8px;background:var(--bar)}
+.bar{height:46px;display:flex;align-items:center;gap:4px;padding:0 8px;background:var(--bar);overflow:hidden}
+@media(max-width:640px){.bar .zoom{display:none}}
 .ib{width:34px;height:34px;border-radius:8px;display:grid;place-items:center;color:var(--mut);flex:none}
 .ib:hover{background:var(--soft);color:var(--ink)}
+.drag{width:28px;align-self:stretch;flex:none}
+/* window buttons and name block: glass style guide v1.3 section 10 */
+.wc{display:flex;gap:8px;padding-left:6px;flex:none}
+.tlb{width:13px;height:13px;border-radius:50%;border:1px solid rgba(0,0,0,.18);padding:0;position:relative;display:grid;place-items:center;flex:none}
+.tlb::before{content:"";position:absolute;inset:-4.5px}
+.tlb svg{width:11px;height:11px;fill:none;stroke:rgba(0,0,0,.55);stroke-width:1.3;stroke-linecap:round;stroke-linejoin:round}
+.tlb:hover svg{stroke:rgba(0,0,0,.8)}
+.tl-c{background:#e5604f}.tl-m{background:#e8b33c}.tl-x{background:#5db55a}
+body.inactive .tlb{background:light-dark(rgba(0,0,0,.14),rgba(255,255,255,.25))}body.inactive .tlb svg{visibility:hidden}
+.nb{margin:0 6px 0 12px;line-height:1.05;flex:none;white-space:nowrap}.nb-n{font-size:17px;font-weight:700}.nb-v{font-size:11px;opacity:.65}
 .ib.on{color:var(--terra)}
 .ib:disabled{opacity:.35;cursor:default}
 .ib svg{width:18px;height:18px;stroke:currentColor;fill:none;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
@@ -168,10 +179,33 @@ button{background:none;border:0;cursor:pointer}
 .dl .acts .link{font-size:13px;padding:2px 8px}
 .panhead{display:flex;align-items:center;justify-content:space-between;margin:0 0 6px}
 .panhead h3{margin:0!important}
+/* Glass look: the bars sit on the blurred window, pages and lists stay solid. Rust switches the blur and
+   tells us through the "glass" event; with glass off none of this applies and the app looks as it always did. */
+html.glass{color-scheme:dark;--bg:#262b29;--bar:transparent;--ink:#f6f2ea;--mut:#d2ccc0;--line:rgba(255,255,255,.22);--soft:rgba(255,255,255,.14);
+--spruce:#6fb0a9;--terra:#d88a73;--dusk:#8fa9c4;--heather:#ad9fb8;--ochre:#d6ad62;--olive:#a8aa6c;--walnut:#b08c70}
+html.glass{background:transparent}
+/* a light wash of the family's glass colour over Windows' own blur */
+html.glass body{background:rgba(30,28,24,.32)}
+html.glass .addr,html.glass .tab.act{background:rgba(255,255,255,.14)}
+html.glass .pill.on{background:color-mix(in srgb,var(--c) 30%,transparent)}
+html.glass .start{background:var(--bg)}
+html.glass .panel{background:transparent}
+html.glass .panel .find,html.glass .panel select{background:rgba(255,255,255,.14)}
+html.glass .panel select option{background:#333a37;color:#f6f2ea}
+html.glass body:has(.panel.open) .start{left:min(300px,86vw)}
+html.glass .menu{background:#333a37;border-color:rgba(255,255,255,.22)}
+html.glass .sw i::after{background:#f6f2ea}
+html.glass .restart{color:#201d19}
 </style>
 </head>
 <body>
 <div class="bar">
+  <div class="wc" role="group" aria-label="Window buttons">
+    <button class="tlb tl-c" id="wClose" title="Close" aria-label="Close"><svg viewBox="0 0 12 12"><path d="M3.6 3.6l4.8 4.8M8.4 3.6l-4.8 4.8"/></svg></button>
+    <button class="tlb tl-m" id="wMin" title="Minimise" aria-label="Minimise"><svg viewBox="0 0 12 12"><path d="M3.2 6h5.6"/></svg></button>
+    <button class="tlb tl-x" id="wMax" title="Maximise" aria-label="Maximise"><svg viewBox="0 0 12 12" id="wMaxIco"><rect x="3.5" y="3.5" width="5" height="5" rx=".6"/></svg></button>
+  </div>
+  <div class="nb" id="nameBlock"><div class="nb-n">Browser</div><div class="nb-v" id="nbVer">Version 2.6.0</div></div>
   <button class="ib" id="menuBtn" title="Settings"><svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h10"/></svg></button>
   <button class="ib" id="backBtn" title="Back"><svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg></button>
   <button class="ib" id="fwdBtn" title="Forward"><svg viewBox="0 0 24 24"><path d="M9 5l7 7-7 7"/></svg></button>
@@ -182,6 +216,7 @@ button{background:none;border:0;cursor:pointer}
   <button class="ib" id="dlBtn" title="Downloads"><i class="ring" hidden></i><svg viewBox="0 0 24 24"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg></button>
   <button class="ib" id="themeBtn" title="Switch light or dark"><svg viewBox="0 0 24 24" id="themeIco"></svg></button>
   <button class="ib" id="claudeBtn" title="Open a tab for Claude"><svg viewBox="0 0 24 24"><path d="M12 3v4M12 17v4M3 12h4M17 12h4M5.6 5.6l2.8 2.8M15.6 15.6l2.8 2.8M18.4 5.6l-2.8 2.8M8.4 15.6l-2.8 2.8"/></svg></button>
+  <div class="drag" id="dragArea" title=""></div>
 </div>
 <div class="tabs" id="tabs"></div>
 
@@ -205,6 +240,7 @@ button{background:none;border:0;cursor:pointer}
   <p class="note" id="defaultNote" hidden></p>
   <div class="row"><span>Search with</span><select id="searchSel"></select></div>
   <div class="row"><span>Appearance</span><select id="themeSel"><option value="auto">Match Windows</option><option value="light">Light</option><option value="dark">Dark</option></select></div>
+  <p class="note" id="glassNote"></p>
   <button class="sw" id="swTnr">Show articles in Times New Roman<i></i></button>
   <button class="sw" id="swPick">Choose files to attach in Database<i></i></button>
   <p class="note">Attach and upload buttons open Database (your Explorer app) instead of Windows' Open box.</p>
@@ -237,12 +273,30 @@ button{background:none;border:0;cursor:pointer}
 <script>
 {
 const T=window.__TAURI__,invoke=T.core.invoke,listen=T.event.listen;
+// No Windows title strip: the bar moves the window, a double-click maximises or restores it, and it has its own buttons.
+{
+  const bar=document.querySelector('.bar'),tabs=document.getElementById('tabs');
+  const empty=e=>e.target===bar||e.target===tabs||e.target.id==='dragArea'||!!e.target.closest?.('#nameBlock');
+  const drag=e=>{if(e.button===0&&empty(e)&&e.detail<2)invoke('win_ctl',{what:'drag'})};
+  const dbl=e=>{if(empty(e))invoke('win_ctl',{what:'max'})};
+  for(const el of [bar,tabs]){el.addEventListener('mousedown',drag);el.addEventListener('dblclick',dbl)}
+  document.getElementById('wMin').onclick=()=>invoke('win_ctl',{what:'min'});
+  document.getElementById('wMax').onclick=()=>invoke('win_ctl',{what:'max'});
+  document.getElementById('wClose').onclick=()=>invoke('win_ctl',{what:'close'});
+  const maxed=m=>{const b=document.getElementById('wMax');b.title=m?'Restore':'Maximise';
+    document.getElementById('wMaxIco').innerHTML=m?'<rect x="2.8" y="4.6" width="4.6" height="4.6" rx=".5"/><path d="M4.6 4.6V3.4a.6.6 0 0 1 .6-.6h3.4a.6.6 0 0 1 .6.6v3.4a.6.6 0 0 1-.6.6H7.4"/>':'<rect x="3.5" y="3.5" width="5" height="5" rx=".6"/>'};
+  const active=a=>document.body.classList.toggle('inactive',!a);
+  listen('active',e=>active(!!e.payload));
+  invoke('win_active_now').then(active).catch(()=>{});
+  listen('maxed',e=>maxed(!!e.payload));
+  invoke('win_maxed').then(maxed).catch(()=>{});
+}
 const $=id=>document.getElementById(id);
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const COLS=['spruce','terra','dusk','ochre','olive','walnut','heather'];
 const ZS=[50,67,75,80,90,100,110,125,150,175,200];
 let S={groups:[{id:1,name:'Work',col:'spruce'},{id:2,name:'Personal',col:'dusk'}],tabs:[],active:null,zoom:{},books:[],next:1,curGroup:1,bmGroup:{}};
-let VERSION='2.1.1';const RELEASES='https://api.github.com/repos/dgtallyinclined/browser/releases/latest';
+let VERSION='2.6.0';const RELEASES='https://api.github.com/repos/dgtallyinclined/browser/releases/latest';
 let newer=null;
 let settings={tnr:true,claude:false,sleep_minutes:5,theme:'auto',merger:false,merger_dir:'',pick_db:true},saved=null,bmQuery='',mergerState=null;
 const opened=new Set();
@@ -339,7 +393,7 @@ function render(){
   $('start').hidden=!!a;
   const asleep=S.tabs.filter(t=>t.asleep).length;
   $('stLeft').textContent=`${S.tabs.length} tab${S.tabs.length===1?'':'s'}, ${asleep} asleep. Ads and trackers blocked.`;
-  $('stRight').innerHTML=(settings.claude?'<span class="claudeon">Claude connection on</span>  ':'')+(newer?`<button class="link upd" id="updLink" title="Open the download page">Version ${esc(newer.v)} is out</button> `:'')+'v'+VERSION;
+  $('stRight').innerHTML=(settings.claude?'<span class="claudeon">Claude connection on</span>  ':'')+(newer?`<button class="link upd" id="updLink" title="Open the download page">Version ${esc(newer.v)} is out</button> `:'')+'';$('nbVer').textContent='Version '+VERSION;
   renderStart();if(panelOpen)renderPanel();
 }
 
@@ -937,6 +991,9 @@ $('dlClear').onclick=()=>{S.dl=[];persist();renderDownloads()};
 $('dlFolder').onclick=()=>invoke('open_downloads_folder').catch(err=>status(String(err)));
 
 listen('open-file',({payload})=>openArg(payload));
+// Glass look: Rust decides (shared setting, Battery saver, Windows transparency) and says so.
+function setGlass(on){document.documentElement.classList.toggle('glass',!!on);const n=$('glassNote');if(n)n.textContent=on?'Glass look is on. Switch it in Manager, Display tab.':'Glass look is off. Switch it in Manager, Display tab.'}
+listen('glass',({payload})=>setGlass(payload));invoke('glass_state').then(setGlass).catch(()=>{});
 $('defaultBtn').onclick=async()=>{
   try{await invoke('make_default');$('defaultNote').hidden=false;$('defaultNote').textContent='Windows Settings is open. Click "Set default" at the top of the Browser page.'}
   catch(e){status('Could not register Browser: '+e)}
@@ -967,7 +1024,6 @@ listen('new-tab',({payload:[from,url]})=>{const f=tab(from);newTab(url,{group:f?
   if(S.active&&tab(S.active))await activate(S.active);else{S.active=null;render()}
   const f=await invoke('launch_file');if(f)openArg(f);
 })();
-}
 
 // ---- Website logins saved to Gateway (see LOGIN_JS in main.rs). No question is asked;
 // this note says what happened for 12 seconds and offers Undo.
@@ -979,6 +1035,7 @@ listen('login-saved',({payload:m})=>{const el=$('stLogin');if(!m||m.result==='sa
   if(m.item&&(m.result==='added'||m.result==='updated')){const u=document.createElement('button');u.className='link';u.textContent='Undo';
     u.onclick=async()=>{try{await invoke('login_undo',{item:m.item});tx.textContent='undone';u.remove()}catch(e){tx.textContent=String(e)}};el.append(u)}
   el.hidden=false;clearTimeout(lt);lt=setTimeout(()=>{el.hidden=true},12000)})}
+}
 </script>
 </body>
 </html>
