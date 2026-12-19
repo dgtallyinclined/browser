@@ -17,6 +17,10 @@ button{background:none;border:0;cursor:pointer}
 .bar{height:46px;display:flex;align-items:center;gap:4px;padding:0 8px;background:var(--bar)}
 .ib{width:34px;height:34px;border-radius:8px;display:grid;place-items:center;color:var(--mut);flex:none}
 .ib:hover{background:var(--soft);color:var(--ink)}
+.drag{width:28px;align-self:stretch;flex:none}
+.wc{display:flex;gap:2px;margin-left:6px;padding-left:6px;border-left:1px solid var(--line)}
+.wc .ib{width:38px}
+.wc .wx:hover{background:#d88a73;color:#201d19}
 .ib.on{color:var(--terra)}
 .ib:disabled{opacity:.35;cursor:default}
 .ib svg{width:18px;height:18px;stroke:currentColor;fill:none;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
@@ -199,6 +203,12 @@ html.glass .restart{color:#201d19}
   <button class="ib" id="dlBtn" title="Downloads"><i class="ring" hidden></i><svg viewBox="0 0 24 24"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg></button>
   <button class="ib" id="themeBtn" title="Switch light or dark"><svg viewBox="0 0 24 24" id="themeIco"></svg></button>
   <button class="ib" id="claudeBtn" title="Open a tab for Claude"><svg viewBox="0 0 24 24"><path d="M12 3v4M12 17v4M3 12h4M17 12h4M5.6 5.6l2.8 2.8M15.6 15.6l2.8 2.8M18.4 5.6l-2.8 2.8M8.4 15.6l-2.8 2.8"/></svg></button>
+  <div class="drag" id="dragArea" title=""></div>
+  <div class="wc">
+    <button class="ib" id="wMin" title="Minimise"><svg viewBox="0 0 24 24"><path d="M6 12h12"/></svg></button>
+    <button class="ib" id="wMax" title="Maximise"><svg viewBox="0 0 24 24" id="wMaxIco"><rect x="6" y="6" width="12" height="12" rx="1.5"/></svg></button>
+    <button class="ib wx" id="wClose" title="Close"><svg viewBox="0 0 24 24"><path d="M7 7l10 10M17 7L7 17"/></svg></button>
+  </div>
 </div>
 <div class="tabs" id="tabs"></div>
 
@@ -255,12 +265,27 @@ html.glass .restart{color:#201d19}
 <script>
 {
 const T=window.__TAURI__,invoke=T.core.invoke,listen=T.event.listen;
+// No Windows title strip: the bar moves the window, a double-click maximises or restores it, and it has its own buttons.
+{
+  const bar=document.querySelector('.bar'),tabs=document.getElementById('tabs');
+  const empty=e=>e.target===bar||e.target===tabs||e.target.id==='dragArea';
+  const drag=e=>{if(e.button===0&&empty(e)&&e.detail<2)invoke('win_ctl',{what:'drag'})};
+  const dbl=e=>{if(empty(e))invoke('win_ctl',{what:'max'})};
+  for(const el of [bar,tabs]){el.addEventListener('mousedown',drag);el.addEventListener('dblclick',dbl)}
+  document.getElementById('wMin').onclick=()=>invoke('win_ctl',{what:'min'});
+  document.getElementById('wMax').onclick=()=>invoke('win_ctl',{what:'max'});
+  document.getElementById('wClose').onclick=()=>invoke('win_ctl',{what:'close'});
+  const maxed=m=>{const b=document.getElementById('wMax');b.title=m?'Restore':'Maximise';
+    document.getElementById('wMaxIco').innerHTML=m?'<rect x="5" y="8" width="11" height="11" rx="1.5"/><path d="M8 8V6.5A1.5 1.5 0 0 1 9.5 5H17.5A1.5 1.5 0 0 1 19 6.5V14.5A1.5 1.5 0 0 1 17.5 16H16"/>':'<rect x="6" y="6" width="12" height="12" rx="1.5"/>'};
+  listen('maxed',e=>maxed(!!e.payload));
+  invoke('win_maxed').then(maxed).catch(()=>{});
+}
 const $=id=>document.getElementById(id);
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const COLS=['spruce','terra','dusk','ochre','olive','walnut','heather'];
 const ZS=[50,67,75,80,90,100,110,125,150,175,200];
 let S={groups:[{id:1,name:'Work',col:'spruce'},{id:2,name:'Personal',col:'dusk'}],tabs:[],active:null,zoom:{},books:[],next:1,curGroup:1,bmGroup:{}};
-let VERSION='2.4.0';const RELEASES='https://api.github.com/repos/dgtallyinclined/browser/releases/latest';
+let VERSION='2.5.0';const RELEASES='https://api.github.com/repos/dgtallyinclined/browser/releases/latest';
 let newer=null;
 let settings={tnr:true,claude:false,sleep_minutes:5,theme:'auto',merger:false,merger_dir:'',pick_db:true},saved=null,bmQuery='',mergerState=null;
 const opened=new Set();

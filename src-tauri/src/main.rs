@@ -280,6 +280,7 @@ mod glass {
     #[link(name = "dwmapi")]
     extern "system" {
         fn DwmSetWindowAttribute(hwnd: *mut c_void, attr: u32, value: *const c_void, size: u32) -> i32;
+        fn DwmExtendFrameIntoClientArea(hwnd: *mut c_void, margins: *const [i32; 4]) -> i32;
     }
 
     fn build() -> u32 {
@@ -309,6 +310,9 @@ mod glass {
             let ok = if backdrop {
                 let (dark, kind): (u32, u32) = (1, if on { 3 } else { 1 });   // 3 = acrylic, 1 = none
                 if on { DwmSetWindowAttribute(hwnd, 20, &dark as *const u32 as *const c_void, 4); }
+                // the window has no title strip, so Windows is asked to draw its glass under the whole window
+                let m: [i32; 4] = if on { [-1, -1, -1, -1] } else { [0, 0, 0, 0] };
+                DwmExtendFrameIntoClientArea(hwnd, &m);
                 DwmSetWindowAttribute(hwnd, 38, &kind as *const u32 as *const c_void, 4) == 0
             } else {
                 accent(hwnd, on)
@@ -342,6 +346,23 @@ fn refresh_glass(_app: &AppHandle, _force_tell: bool) {}
 fn glass_state(app: AppHandle) -> bool {
     app.state::<Mutex<Ui>>().lock().unwrap().glass
 }
+
+// The window has no Windows title strip (his "Mac way", 18/12): the bar carries its own
+// minimise, maximise and close buttons, and dragging the bar moves the window.
+#[tauri::command]
+fn win_ctl(app: AppHandle, what: String) {
+    let Some(w) = app.get_window("main") else { return };
+    match what.as_str() {
+        "min" => { let _ = w.minimize(); }
+        "max" => { if w.is_maximized().unwrap_or(false) { let _ = w.unmaximize(); } else { let _ = w.maximize(); } }
+        "close" => { let _ = w.close(); }
+        "drag" => { let _ = w.start_dragging(); }
+        _ => {}
+    }
+}
+
+#[tauri::command]
+fn win_maxed(app: AppHandle) -> bool { app.get_window("main").and_then(|w| w.is_maximized().ok()).unwrap_or(false) }
 
 // Light or dark for everything: the browser's own screens, the book reader
 // and every website that offers a dark version.
@@ -1456,7 +1477,7 @@ fn main() {
             open_tab, show_tab, close_tab, go, nav, set_zoom, set_panel, load_state, save_state,
             get_settings, set_settings, restart, pick_book, file_url, read_book,
             chrome_bookmarks, pick_bookmarks_file, merger_post, merger_allow, merger_start, merger_pick_dir, launch_file, make_default, is_default,
-            cancel_download, cancel_upload, open_download, open_downloads_folder, tabs_playing_audio, login_undo, glass_state
+            cancel_download, cancel_upload, open_download, open_downloads_folder, tabs_playing_audio, login_undo, glass_state, win_ctl, win_maxed
         ])
         .setup(|app| {
             let handle = app.handle().clone();
@@ -1470,6 +1491,8 @@ fn main() {
                 .inner_size(1280.0, 820.0)
                 .min_inner_size(520.0, 400.0)
                 .maximized(true)
+                .decorations(false)
+                .shadow(true)
                 // See-through, so Windows can blur what is behind the bars when the glass look is on.
                 // With glass off the bars paint themselves solid and nothing shows through.
                 .transparent(true)
@@ -1495,6 +1518,7 @@ fn main() {
             win.on_window_event(move |e| {
                 if let WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } = e {
                     layout(&h2);
+                    let _ = h2.emit_to("chrome", "maxed", h2.get_window("main").and_then(|w| w.is_maximized().ok()).unwrap_or(false));
                 }
                 if let WindowEvent::Focused(true) = e {
                     refresh_glass(&h2, false);
