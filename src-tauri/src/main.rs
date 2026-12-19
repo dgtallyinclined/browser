@@ -252,6 +252,12 @@ mod glass {
         fn GetModuleHandleW(name: *const u16) -> *mut c_void;
         fn GetProcAddress(module: *mut c_void, name: *const u8) -> *mut c_void;
     }
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetWindowLongPtrW(h: *mut c_void, i: i32) -> isize;
+        fn SetWindowLongPtrW(h: *mut c_void, i: i32, v: isize) -> isize;
+        fn SetWindowPos(h: *mut c_void, after: *mut c_void, x: i32, y: i32, cx: i32, cy: i32, f: u32) -> i32;
+    }
 
     /// Windows refused the blur once: stay solid until the next start.
     static REFUSED: AtomicBool = AtomicBool::new(false);
@@ -305,13 +311,24 @@ mod glass {
     /// Windows 11 22H2 and later: the system's own acrylic backdrop for app windows, in its dark form.
     /// Earlier Windows 11: the accent method with the family tint (30, 28, 24 at half strength).
     pub fn apply(hwnd: *mut c_void, on: bool) -> bool {
-        let backdrop = match std::env::var("BROWSER_GLASS_MODE").as_deref() { Ok("accent") => false, Ok("backdrop") => true, _ => build() >= 22523 };
+        // Testing only: BROWSER_GLASS_MODE = accent | backdrop | backdrop-noextend picks the method on the laptop.
+        let mode = std::env::var("BROWSER_GLASS_MODE").unwrap_or_default();
+        let backdrop = match mode.as_str() { "accent" => false, "backdrop" | "backdrop-noextend" => true, _ => build() >= 22523 };
         unsafe {
             let ok = if backdrop {
                 let (dark, kind): (u32, u32) = (1, if on { 3 } else { 1 });   // 3 = acrylic, 1 = none
                 if on { DwmSetWindowAttribute(hwnd, 20, &dark as *const u32 as *const c_void, 4); }
-                // the window has no title strip, so Windows is asked to draw its glass under the whole window
-                let m: [i32; 4] = if on { [-1, -1, -1, -1] } else { [0, 0, 0, 0] };
+                // 2.5.0 on Windows: stretching the glass under the whole window also brought back Windows' own
+                // caption: a band in the accent colour and faint second min/max/close buttons. So while glass is on
+                // the caption gets no colour (35 = none) and the window drops its system-menu style, which is what
+                // makes Windows draw those buttons. Alt+F4 and Windows+arrows still work.
+                let caption: u32 = if on { 0xFFFF_FFFE } else { 0xFFFF_FFFF };
+                DwmSetWindowAttribute(hwnd, 35, &caption as *const u32 as *const c_void, 4);
+                let style = GetWindowLongPtrW(hwnd, -16);
+                let want = if on { style & !0x0008_0000 } else { style | 0x0008_0000 };   // WS_SYSMENU
+                if want != style { SetWindowLongPtrW(hwnd, -16, want); SetWindowPos(hwnd, std::ptr::null_mut(), 0, 0, 0, 0, 0x0027); }
+                let extend = on && mode != "backdrop-noextend";
+                let m: [i32; 4] = if extend { [-1, -1, -1, -1] } else { [0, 0, 0, 0] };
                 DwmExtendFrameIntoClientArea(hwnd, &m);
                 DwmSetWindowAttribute(hwnd, 38, &kind as *const u32 as *const c_void, 4) == 0
             } else {
@@ -360,6 +377,23 @@ fn win_ctl(app: AppHandle, what: String) {
         _ => {}
     }
 }
+
+/// Is our window the one in front? (Focus moving into a web page inside the window still counts as in front.)
+#[cfg(windows)]
+fn win_active(app: &AppHandle) -> bool {
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetForegroundWindow() -> *mut std::ffi::c_void;
+        fn GetAncestor(h: *mut std::ffi::c_void, flags: u32) -> *mut std::ffi::c_void;
+    }
+    let Some(hwnd) = app.get_window("main").and_then(|w| w.hwnd().ok()) else { return true };
+    unsafe { let fg = GetForegroundWindow(); !fg.is_null() && GetAncestor(fg, 2) == hwnd.0 as *mut std::ffi::c_void }
+}
+#[cfg(not(windows))]
+fn win_active(app: &AppHandle) -> bool { app.get_window("main").and_then(|w| w.is_focused().ok()).unwrap_or(true) }
+
+#[tauri::command]
+fn win_active_now(app: AppHandle) -> bool { win_active(&app) }
 
 #[tauri::command]
 fn win_maxed(app: AppHandle) -> bool { app.get_window("main").and_then(|w| w.is_maximized().ok()).unwrap_or(false) }
@@ -1477,7 +1511,7 @@ fn main() {
             open_tab, show_tab, close_tab, go, nav, set_zoom, set_panel, load_state, save_state,
             get_settings, set_settings, restart, pick_book, file_url, read_book,
             chrome_bookmarks, pick_bookmarks_file, merger_post, merger_allow, merger_start, merger_pick_dir, launch_file, make_default, is_default,
-            cancel_download, cancel_upload, open_download, open_downloads_folder, tabs_playing_audio, login_undo, glass_state, win_ctl, win_maxed
+            cancel_download, cancel_upload, open_download, open_downloads_folder, tabs_playing_audio, login_undo, glass_state, win_ctl, win_maxed, win_active_now
         ])
         .setup(|app| {
             let handle = app.handle().clone();
@@ -1520,8 +1554,11 @@ fn main() {
                     layout(&h2);
                     let _ = h2.emit_to("chrome", "maxed", h2.get_window("main").and_then(|w| w.is_maximized().ok()).unwrap_or(false));
                 }
-                if let WindowEvent::Focused(true) = e {
-                    refresh_glass(&h2, false);
+                if let WindowEvent::Focused(f) = e {
+                    if *f { refresh_glass(&h2, false); }
+                    // the window buttons go soft grey while another program is in front (style guide 10)
+                    let h4 = h2.clone();
+                    std::thread::spawn(move || { std::thread::sleep(std::time::Duration::from_millis(60)); let _ = h4.emit_to("chrome", "active", win_active(&h4)); });
                 }
             });
             Ok(())
